@@ -15,7 +15,10 @@ pub fn clean(html: &str, base: &Url) -> String {
         .rm_tag_attributes("img", &["width", "height", "align"])
         .add_tag_attributes("a", &["id"])
         .add_generic_attributes(&["id"])
-        .add_allowed_classes("span", &["host"])
+        .add_allowed_classes("span", &["host", "tweet-handle"])
+        .add_allowed_classes("blockquote", &["tweet", "tweet-quote"])
+        .add_allowed_classes("p", &["tweet-by", "tweet-text", "tweet-media", "tweet-card", "tweet-foot"])
+        .add_allowed_classes("img", &["tweet-avatar"])
         .link_rel(None)
         .strip_comments(true)
         .attribute_filter(move |el, attr, value| -> Option<Cow<'_, str>> {
