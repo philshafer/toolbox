@@ -22,14 +22,22 @@ mod server;
 mod sitelist;
 mod sites;
 mod stats;
+mod synd;
 mod target;
+mod tweet;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const DEFAULT_UA: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:144.0) Gecko/20100101 Firefox/144.0";
+/// An honest User-Agent.  Claiming to be a browser does more harm than
+/// good: bot screens (Cloudflare and others) see that the connection
+/// does not look like that browser and answer with a script challenge
+/// (403) or no answer at all, while a self-identified client gets the
+/// page.  On 2026-11-14 the Firefox string got 403 from people.com and
+/// hollywoodintoto.com and timeouts from washingtonpost.com; this one
+/// got the page from all three and the same page everywhere else.
+pub const DEFAULT_UA: &str = "Mozilla/5.0 (compatible; angel/0.1)";
 
 #[derive(Debug, Clone)]
 pub struct Opts {
