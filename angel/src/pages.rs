@@ -52,6 +52,23 @@ article img, article video { max-width: 100%; height: auto; display: block; marg
 figure { margin: 1.2rem 0; }
 figcaption { color: var(--muted); font-size: .9rem; }
 blockquote { margin: 1rem 0; padding-left: 1rem; border-left: 3px solid var(--rule); }
+blockquote.tweet {
+  max-width: 34rem; margin: 1.2rem 0; padding: .7rem 1rem;
+  border: 1px solid var(--rule); border-radius: .8rem; background: var(--bar);
+  font: 1rem/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+blockquote.tweet p { margin: .4rem 0; }
+blockquote.tweet a { text-decoration: none; }
+blockquote.tweet a:hover { text-decoration: underline; }
+.tweet-by a { color: var(--fg); }
+.tweet-handle, .tweet-foot, .tweet-foot a { color: var(--muted); font-size: .9rem; }
+article img.tweet-avatar {
+  display: inline-block; width: 2.4rem; height: 2.4rem; margin: 0 .6rem 0 0;
+  border-radius: 50%; vertical-align: middle;
+}
+.tweet-media, .tweet-card { font-size: .9rem; }
+article .tweet-media img, article .tweet-card img { margin: .3rem 0; border-radius: .6rem; }
+blockquote.tweet-quote { margin: .6rem 0; background: var(--bg); }
 pre, code { font-size: .9em; }
 pre { overflow-x: auto; padding: .6rem; background: var(--bar); }
 table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
