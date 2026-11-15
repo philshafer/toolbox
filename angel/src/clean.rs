@@ -6,6 +6,7 @@
 //! - resolve lazy-load images and `<picture>`/`srcset` to one `src`
 //! - use `<noscript>` image copies when the real image is missing
 //! - drop tiny images and images from ad/tracker hosts
+//! - turn embedded X posts into cards (see `tweet`)
 //! - turn `<video>`, `<audio>`, and `<iframe>` into plain links
 
 use std::sync::OnceLock;
@@ -14,18 +15,21 @@ use dom_query::{Document, NodeRef};
 use url::Url;
 
 use crate::pages::esc;
+use crate::tweet;
 
 pub fn preclean(doc: &Document, base: &Url) {
     doc.select("script:not([type=\"application/ld+json\"]), style, link, template, \
                 form, button, input, select, textarea, dialog, object, embed, \
                 [hidden]")
         .remove();
+    tweet::mark(doc);
     remove_display_none(doc);
     remove_junk(doc);
     noscript_images(doc);
     lazy_images(doc, base);
     media_links(doc, base);
     drop_bad_images(doc, base);
+    unwrap_images(doc);
 }
 
 fn remove_display_none(doc: &Document) {
@@ -135,7 +139,11 @@ fn real_src_of(n: &NodeRef) -> Option<String> {
     } else {
         n.descendants_it().find(|d| d.has_name("img"))?
     };
-    img.attr("src").map(|s| s.to_string()).filter(|s| !is_placeholder(s))
+    img.attr("src")
+        .map(|s| s.to_string())
+        .filter(|s| !is_placeholder(s))
+        // A lazy image is as good: `lazy_images` fills its src later.
+        .or_else(|| LAZY_SRC.iter().chain(LAZY_SRCSET).find_map(|a| img.attr(a)).map(|s| s.to_string()))
 }
 
 /// Placeholder `src` values used while a lazy loader is pending.
@@ -309,8 +317,36 @@ fn drop_bad_images(doc: &Document, base: &Url) {
             (Some(x), None) | (None, Some(x)) => x <= 4,
             _ => false,
         };
-        if bad_host || tiny {
+        if bad_host || tiny || is_svg(&src) {
             img.remove_from_parent();
+        }
+    }
+}
+
+/// SVG images are logos and icons, and the image proxy refuses them.
+fn is_svg(src: &str) -> bool {
+    let s = src.trim().to_ascii_lowercase();
+    let path = s.split(['?', '#']).next().unwrap_or("");
+    s.starts_with("data:image/svg") || path.ends_with(".svg")
+}
+
+/// Lift each image out of `<div>`/`<span>` wrappers that hold nothing
+/// else (People's `figure > div.figure-media > div.img-placeholder >
+/// img`).  Readability scores such a div by its class alone (names
+/// holding "media", "meta", ... weigh negative) and drops it, image
+/// and all; with the wrappers gone the image sits in the figure or
+/// paragraph around it.
+fn unwrap_images(doc: &Document) {
+    for img in doc.select("img").nodes() {
+        let mut at = *img;
+        while let Some(p) = at.parent()
+            && (p.has_name("div") || p.has_name("span"))
+            && p.children_it(false).all(|c| c.id == at.id || (c.is_text() && c.text().trim().is_empty()))
+        {
+            at = p;
+        }
+        if at.id != img.id {
+            at.replace_with(img);
         }
     }
 }
@@ -373,7 +409,7 @@ fn media_links(doc: &Document, base: &Url) {
         } else {
             format!("Embedded content: {}", title.unwrap_or_else(|| host.clone()))
         };
-        n.replace_with_html(media_link(&watch_url(&u), &label, None));
+        player_box(n).replace_with_html(media_link(&watch_url(&u), &label, None));
     }
 
     for (tag, what) in [("video", "Video"), ("audio", "Audio")] {
@@ -396,12 +432,90 @@ fn media_links(doc: &Document, base: &Url) {
                         Some(t) if !t.trim().is_empty() => format!("{what}: {}", t.trim()),
                         _ => what.to_string(),
                     };
-                    n.replace_with_html(media_link(&u, &label, poster));
+                    player_box(n).replace_with_html(media_link(&u, &label, poster));
                 }
                 None => n.remove_from_parent(),
             }
         }
     }
+
+    // Script-driven players (Fox's `div.video-player[data-video-id]`)
+    // that hold a link to the video's page and a poster.  Readability
+    // drops such a block (all link, little text), so make it the same
+    // link a frame gets.  A player with no link is left alone.
+    for n in doc.select("[data-video-id]").nodes() {
+        if n.parent().is_none() {
+            continue;
+        }
+        // The link must be to the video: naming its id or "video"
+        // (CNN's player also links its home page).
+        let id = n.attr_or("data-video-id", "").trim().to_string();
+        let Some(u) = n
+            .descendants_it()
+            .filter(|d| d.has_name("a"))
+            .filter_map(|a| a.attr("href").and_then(|h| base.join(h.trim()).ok()))
+            .find(|u| {
+                (u.scheme() == "http" || u.scheme() == "https")
+                    && u.host_str().is_some_and(|h| !h.contains(".."))
+                    && ((!id.is_empty() && u.as_str().contains(&id)) || u.path().to_ascii_lowercase().contains("video"))
+            })
+        else {
+            continue;
+        };
+        let img = n.descendants_it().find(|d| d.has_name("img"));
+        let poster = img.and_then(|i| i.attr("src")).map(|p| abs(base, &p));
+        let title = ["data-video-title", "data-headline", "title"]
+            .iter()
+            .find_map(|a| n.attr(a))
+            .or_else(|| img.and_then(|i| i.attr("alt")))
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let bx = player_box(n);
+        // A caption that already shows the title (Fox's h4 link) would
+        // repeat it, and the doubled link text can push the block past
+        // readability's link-density cut.
+        let label = match title {
+            Some(t) if !shown_nearby(&bx, &t) => format!("Video: {t}"),
+            _ => "Video".to_string(),
+        };
+        bx.replace_with_html(media_link(&u, &label, poster));
+    }
+}
+
+/// Other text a player's box may hold and still be replaced by the
+/// player's link: control labels ("close", "Video"), not a caption.
+const PLAYER_BOX_EXTRA: usize = 20;
+
+/// The outermost `<div>`/`<span>`/`<section>` around player `n` that
+/// holds little else (no other image, at most `PLAYER_BOX_EXTRA`
+/// characters of other text), or `n` itself.  Its link replaces that
+/// box: a box of controls and a link is all links to readability,
+/// which drops it.
+/// Ancestors of a player box checked for a caption that shows its
+/// title.
+const CAPTION_DEPTH: usize = 2;
+
+/// True when `title` appears in the text near `bx` (within
+/// CAPTION_DEPTH ancestors) but outside `bx` itself.
+fn shown_nearby(bx: &NodeRef, title: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = norm(title);
+    let own = norm(&bx.text()).matches(t.as_str()).count();
+    bx.ancestors_it(Some(CAPTION_DEPTH)).any(|a| norm(&a.text()).matches(t.as_str()).count() > own)
+}
+
+fn player_box<'a>(n: &NodeRef<'a>) -> NodeRef<'a> {
+    let imgs = |x: &NodeRef| x.descendants_it().filter(|d| d.has_name("img")).count();
+    let (own_chars, own_imgs) = (chars(n), imgs(n));
+    let mut at = *n;
+    while let Some(p) = at.parent()
+        && (p.has_name("div") || p.has_name("span") || p.has_name("section"))
+        && chars(&p) <= own_chars + PLAYER_BOX_EXTRA
+        && imgs(&p) == own_imgs
+    {
+        at = p;
+    }
+    at
 }
 
 #[cfg(test)]
@@ -412,6 +526,34 @@ mod tests {
         let doc = Document::from(html);
         preclean(&doc, &Url::parse("https://example.com/a/").unwrap());
         doc.select("body").inner_html().to_string().trim().to_string()
+    }
+
+    #[test]
+    fn video_players() {
+        assert_eq!(
+            run("<div class=\"m video-player\" data-video-id=\"64\" data-video-title=\"Clip\">\
+                 <a href=\"/video/64\"><picture><img src=\"/p.jpg\" alt=\"Alt\"></picture> <span>Video</span></a></div>"),
+            format!("<p><a href=\"https://example.com/video/64\" {MEDIA_ATTR}=\"\"><img src=\"https://example.com/p.jpg\" alt=\"\"><br>Video: Clip</a></p>")
+        );
+        // Its box of controls goes with it; the caption beside it stays.
+        assert_eq!(
+            run("<div class=f><div class=contain><div class=control><a href=\"#\">close</a></div>\
+                 <div data-video-id=\"64\"><a href=\"/video/64\">Video</a></div></div>\
+                 <div class=info><p>A caption long enough that it is not a control label.</p></div></div>"),
+            format!("<div class=\"f\"><p><a href=\"https://example.com/video/64\" {MEDIA_ATTR}=\"\">Video</a></p>\
+                 <div class=\"info\"><p>A caption long enough that it is not a control label.</p></div></div>")
+        );
+        // A caption that shows the title keeps it out of the label.
+        assert_eq!(
+            run("<div class=f><div data-video-id=\"64\" data-video-title=\"The Clip\"><a href=\"/video/64\">Video</a></div>\
+                 <h4><a href=\"/video/64\">The  Clip</a></h4><p>A caption long enough that it is not a control label.</p></div>"),
+            format!("<div class=\"f\"><p><a href=\"https://example.com/video/64\" {MEDIA_ATTR}=\"\">Video</a></p>\
+                 <h4><a href=\"/video/64\">The  Clip</a></h4><p>A caption long enough that it is not a control label.</p></div>")
+        );
+        // A link that is not to the video (a logo's home link) is not used.
+        assert_eq!(run("<div data-video-id=\"9\"><a href=\"/\">Home</a></div>"), "<div data-video-id=\"9\"><a href=\"/\">Home</a></div>");
+        // No link to the video's page: left as it was.
+        assert_eq!(run("<div data-video-id=\"9\"><p>x</p></div>"), "<div data-video-id=\"9\"><p>x</p></div>");
     }
 
     #[test]
@@ -451,12 +593,16 @@ mod tests {
     #[test]
     fn noscript() {
         assert_eq!(
-            run("<div><noscript><img src=\"/n.jpg\"></noscript></div>"),
-            "<div><img src=\"/n.jpg\"></div>"
+            run("<p><noscript><img src=\"/n.jpg\"></noscript></p>"),
+            "<p><img src=\"/n.jpg\"></p>"
         );
         assert_eq!(
-            run("<div><img src=\"/a.jpg\"><noscript><img src=\"/a.jpg\"></noscript></div>"),
-            "<div><img src=\"/a.jpg\"></div>"
+            run("<p><img src=\"/a.jpg\"><noscript><img src=\"/a.jpg\"></noscript></p>"),
+            "<p><img src=\"/a.jpg\"></p>"
+        );
+        assert_eq!(
+            run("<p><img data-src=\"/a.jpg\"><noscript><img src=\"/a.jpg\"></noscript></p>"),
+            "<p><img src=\"https://example.com/a.jpg\"></p>"
         );
         assert_eq!(run("<p>x<noscript>Enable JavaScript</noscript></p>"), "<p>x</p>");
     }
@@ -477,6 +623,22 @@ mod tests {
         assert_eq!(run("<img src=\"/i.png\" width=1 height=1>"), "");
         assert_eq!(run("<img src=\"/i.png\" width=\"32\" height=\"32\">"), "");
         assert_eq!(run("<img src=\"/i.png\" width=\"640\">"), "<img src=\"/i.png\" width=\"640\">");
+        assert_eq!(run("<img src=\"/logo.SVG?v=2\" width=\"164\">"), "");
+        assert_eq!(run("<img src=\"/w/Map.svg.png\" width=\"640\">"), "<img src=\"/w/Map.svg.png\" width=\"640\">");
+    }
+
+    #[test]
+    fn image_wrappers() {
+        assert_eq!(
+            run("<figure><div class=figure-media>\n<div class=x><img src=\"/i.png\"></div></div>\
+                 <figcaption>C</figcaption></figure>"),
+            "<figure><img src=\"/i.png\"><figcaption>C</figcaption></figure>"
+        );
+        // A div holding text as well stays.
+        assert_eq!(
+            run("<div class=x><img src=\"/i.png\"> caption</div>"),
+            "<div class=\"x\"><img src=\"/i.png\"> caption</div>"
+        );
     }
 
     #[test]
