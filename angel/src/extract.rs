@@ -2,6 +2,8 @@
 
 use url::Url;
 
+use crate::tweet;
+
 /// Below this much article text we call extraction a failure and
 /// show the fallback page instead.
 pub const MIN_TEXT: usize = 200;
@@ -23,7 +25,11 @@ pub enum Outcome {
 
 /// Run readability over an already parsed (and pre-cleaned) page.
 pub fn extract(doc: dom_query::Document, url: &Url) -> Outcome {
-    let mut r = match dom_smoothie::Readability::with_document(doc, Some(url.as_str()), None) {
+    // Keep the tweet card classes (and readability's own "page").
+    let mut classes: Vec<String> = tweet::CLASSES.iter().map(|c| c.to_string()).collect();
+    classes.push("page".into());
+    let config = dom_smoothie::Config { classes_to_preserve: classes, ..dom_smoothie::Config::default() };
+    let mut r = match dom_smoothie::Readability::with_document(doc, Some(url.as_str()), Some(config)) {
         Ok(r) => r,
         Err(e) => return Outcome::Failed { title: None, why: e.to_string() },
     };
