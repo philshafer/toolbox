@@ -9,6 +9,9 @@
 //! - JSON-LD articleBody, when readability is short or much shorter
 //! - the AMP alternate, when there is still nothing
 //! - the fallback page
+//!
+//! Embedded X posts become cards in the pre-clean pass; with network
+//! access (`Net`), the article's cards are then filled in from X.
 
 use std::fs;
 use std::process::ExitCode;
@@ -19,7 +22,7 @@ use url::Url;
 
 use crate::extract::{self, MIN_TEXT, Outcome};
 use crate::pages::{self, Alt, ArticleView};
-use crate::{charset, clean, embedded, index, rewrite, sanitize};
+use crate::{charset, clean, embedded, index, rewrite, sanitize, tweet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -38,6 +41,12 @@ pub struct Rendered {
 
 /// Fetch the AMP alternate: (body, content type, final URL).
 pub type AmpFetch<'a> = &'a dyn Fn(&Url) -> Option<(Vec<u8>, String, Url)>;
+
+/// What render may fetch; `--render` has none.
+pub struct Net<'a> {
+    pub amp: AmpFetch<'a>,
+    pub tweets: tweet::Lookup<'a>,
+}
 
 /// Fewest headlines for the headlines view to be worth offering.
 const MIN_HEADS: usize = 8;
@@ -74,7 +83,7 @@ fn parse(html: &str, url: &Url) -> Parsed {
     Parsed { title, site, lead, emb, ix, art }
 }
 
-pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, amp: Option<AmpFetch>) -> Rendered {
+pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, net: Option<&Net>) -> Rendered {
     let html = charset::decode(body, content_type);
     let p = parse(&html, url);
 
@@ -107,9 +116,10 @@ pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, amp: Optio
     let mut r = if want_heads {
         headlines_page(&p, url)
     } else {
-        article_chain(p, url, amp)
+        article_chain(p, url, net)
     };
-    r.info = format!("{} {info}", r.kind);
+    // article_chain leaves its own notes (tweet counts) in r.info.
+    r.info = format!("{} {info}{}", r.kind, r.info);
     r
 }
 
@@ -162,13 +172,23 @@ fn headlines_page(p: &Parsed, url: &Url) -> Rendered {
 
 /// Put the page's og:image in front when the article has no image of
 /// its own (lead photos often sit in a hero block outside the text).
+/// Images in an X card are the post's, not the story's.
 fn with_lead(content: &str, lead: Option<&str>) -> String {
     match lead {
-        Some(src) if !content.contains("<img") => {
+        Some(src) if !has_own_image(content) => {
             format!("<figure><img src=\"{}\" alt=\"\"></figure>\n{content}", pages::esc(src))
         }
         _ => content.to_string(),
     }
+}
+
+fn has_own_image(content: &str) -> bool {
+    if !content.contains("<img") {
+        return false;
+    }
+    let doc = Document::from(content);
+    let card = format!("blockquote[{}]", tweet::ATTR);
+    doc.select("img").nodes().iter().any(|i| !i.ancestors_it(None).any(|a| a.is(&card)))
 }
 
 fn heads_alt(p: &Parsed, url: &Url) -> Option<Alt> {
@@ -176,13 +196,20 @@ fn heads_alt(p: &Parsed, url: &Url) -> Option<Alt> {
         .then(|| Alt { label: "view as headlines", href: rewrite::mode_url("headlines", url) })
 }
 
-fn article_chain(p: Parsed, url: &Url, amp: Option<AmpFetch>) -> Rendered {
+/// Fill in the X cards, then sanitize; the note is for the log.
+fn finish(content: &str, base: &Url, net: Option<&Net>) -> (String, String) {
+    let (html, cards, filled) = tweet::enrich(content, net.map(|n| n.tweets));
+    let note = if cards > 0 { format!(" tweets={filled}/{cards}") } else { String::new() };
+    (sanitize::clean(&html, base), note)
+}
+
+fn article_chain(p: Parsed, url: &Url, net: Option<&Net>) -> Rendered {
     let alt = heads_alt(&p, url);
     let jsonld = p.emb.article_body.as_deref().filter(|b| embedded::text_len(b) >= MIN_TEXT);
 
     if let Outcome::Article(a) = &p.art
         && jsonld.is_none_or(|b| embedded::text_len(b) < a.text_len * 2) {
-            let content = sanitize::clean(&with_lead(&a.content, p.lead.as_deref()), url);
+            let (content, info) = finish(&with_lead(&a.content, p.lead.as_deref()), url, net);
             let html = pages::article(&ArticleView {
                 orig: url,
                 title: &a.title,
@@ -192,7 +219,7 @@ fn article_chain(p: Parsed, url: &Url, amp: Option<AmpFetch>) -> Rendered {
                 source_note: None,
                 alt,
             });
-            return Rendered { html, kind: "article", info: String::new() };
+            return Rendered { html, kind: "article", info };
         }
 
     let (title, byline, site) = match &p.art {
@@ -215,12 +242,13 @@ fn article_chain(p: Parsed, url: &Url, amp: Option<AmpFetch>) -> Rendered {
         return Rendered { html, kind: "jsonld", info: String::new() };
     }
 
-    if let (Some(amp_url), Some(fetch)) = (&p.emb.amp, amp)
-        && let Some((body, ct, final_url)) = fetch(amp_url) {
+    if let (Some(amp_url), Some(net)) = (&p.emb.amp, net)
+        && let Some((body, ct, final_url)) = (net.amp)(amp_url) {
             let html = charset::decode(&body, &ct);
             let q = parse(&html, &final_url);
             if let Outcome::Article(a) = &q.art {
-                let content = sanitize::clean(&with_lead(&a.content, q.lead.as_deref().or(p.lead.as_deref())), &final_url);
+                let lead = q.lead.as_deref().or(p.lead.as_deref());
+                let (content, info) = finish(&with_lead(&a.content, lead), &final_url, Some(net));
                 let html = pages::article(&ArticleView {
                     orig: url,
                     title: &a.title,
@@ -230,7 +258,7 @@ fn article_chain(p: Parsed, url: &Url, amp: Option<AmpFetch>) -> Rendered {
                     source_note: Some("Text from the page's AMP version."),
                     alt,
                 });
-                return Rendered { html, kind: "amp", info: String::new() };
+                return Rendered { html, kind: "amp", info };
             }
         }
 
@@ -320,4 +348,18 @@ fn header_content_type(path: &str) -> Option<String> {
         .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.trim().to_string())
         .next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lead() {
+        let lead = Some("https://e.com/lead.jpg");
+        let card = format!("<blockquote class=\"tweet\" {}=\"1\"><p><img src=\"/a.jpg\"></p></blockquote>", tweet::ATTR);
+        assert!(with_lead(&format!("<p>t</p>{card}"), lead).starts_with("<figure><img src=\"https://e.com/lead.jpg\""));
+        assert_eq!(with_lead("<p><img src=\"/own.jpg\"></p>", lead), "<p><img src=\"/own.jpg\"></p>");
+        assert_eq!(with_lead("<p>t</p>", None), "<p>t</p>");
+    }
 }
