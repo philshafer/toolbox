@@ -21,6 +21,7 @@ use crate::render::Mode;
 use crate::sitelist::{self, SiteList};
 use crate::sites::Sites;
 use crate::stats::{self, Row, Stat, Stats};
+use crate::tweet::{self, Tweet};
 use crate::{Opts, clean, pages, render, rewrite, target};
 
 struct App {
@@ -28,6 +29,8 @@ struct App {
     fetcher: Fetcher,
     pages: Cache<Page>,
     images: Cache<Img>,
+    /// X posts by ID; None (not found) is cached too, for less long.
+    tweets: Cache<Option<Tweet>>,
     list: SiteList,
     sites: Sites,
     stats: Stats,
@@ -124,6 +127,7 @@ pub fn run(opts: Opts) -> Result<(), String> {
         fetcher: Fetcher::new(&opts.user_agent, opts.allow_private),
         pages: Cache::new(opts.cache_mb * MIB, min, 24 * HOUR),
         images: Cache::new(opts.image_cache_mb * MIB, min, 7 * 24 * HOUR),
+        tweets: Cache::new(8 * MIB, min, 7 * 24 * HOUR),
         list: SiteList::open(opts.list.clone()),
         sites: Sites::open(opts.sites.clone()),
         stats: Stats::new(opts.stats_size, opts.log.as_deref())?,
@@ -532,27 +536,72 @@ fn fetch_page(app: &App, url: &Url, mode: Mode, st: &mut Stat) -> Result<(Page, 
         return Ok((Page::Redirect { to, note: format!("non-html {}", f.content_type) }, size, ttl));
     }
 
-    // The AMP fetch happens inside render; its time is kept apart so
-    // render time is Angel's own.
-    let amp_time = std::cell::Cell::new(Duration::ZERO);
-    let amp_bytes = std::cell::Cell::new(0u64);
+    // The AMP and X fetches happen inside render; their time is kept
+    // apart so render time is Angel's own.
+    let net_time = std::cell::Cell::new(Duration::ZERO);
+    let net_bytes = std::cell::Cell::new(0u64);
     let amp = |u: &Url| -> Option<(Vec<u8>, String, Url)> {
         let t = Instant::now();
         let site = app.sites.for_host(u.host_str().unwrap_or(""));
         let a = app.fetcher.get(u, HTML_ACCEPT, fetch::HTML_LIMIT, is_html, &site);
-        amp_time.set(amp_time.get() + t.elapsed());
+        net_time.set(net_time.get() + t.elapsed());
         let a = a.ok()?;
-        amp_bytes.set(amp_bytes.get() + a.body.len() as u64);
+        net_bytes.set(net_bytes.get() + a.body.len() as u64);
         (a.status < 400 && !a.skipped).then_some((a.body, a.content_type, a.url))
     };
+    let tweets = |want: &[(String, bool)]| -> Vec<Option<Tweet>> {
+        let t = Instant::now();
+        let (got, bytes) = lookup_tweets(app, want);
+        net_time.set(net_time.get() + t.elapsed());
+        net_bytes.set(net_bytes.get() + bytes);
+        got
+    };
+    let net = render::Net { amp: &amp, tweets: &tweets };
     let t = Instant::now();
-    let r = render::render(&f.body, &f.content_type, &f.url, mode, Some(&amp));
-    let render_time = t.elapsed().saturating_sub(amp_time.get());
+    let r = render::render(&f.body, &f.content_type, &f.url, mode, Some(&net));
+    let render_time = t.elapsed().saturating_sub(net_time.get());
     st.render_ms = Some(render_time.as_millis() as u64);
-    st.origin_bytes += amp_bytes.get();
+    st.origin_bytes += net_bytes.get();
     let info = format!("{} fetched={}KB render={}ms", r.info, f.body.len() / 1024, render_time.as_millis());
     let size = r.html.len() + info.len() + f.url.as_str().len();
     Ok((Page::Html { html: r.html, info, orig: f.url }, size, ttl))
+}
+
+/// X posts at most this many at a time.
+const TWEET_THREADS: usize = 6;
+
+/// The posts asked for, from the cache or from X (a few at a time, in
+/// parallel), and the bytes read from X.
+fn lookup_tweets(app: &App, want: &[(String, bool)]) -> (Vec<Option<Tweet>>, u64) {
+    let quick = app.fetcher.with_timeout(tweet::TIMEOUT);
+    let mut got = Vec::with_capacity(want.len());
+    let mut bytes = 0;
+    for chunk in want.chunks(TWEET_THREADS) {
+        thread::scope(|s| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|(id, has_text)| {
+                    let quick = &quick;
+                    s.spawn(move || {
+                        if let Some(hit) = app.tweets.get(id) {
+                            return ((*hit.val).clone(), 0);
+                        }
+                        let f = tweet::fetch(quick, id, *has_text);
+                        let size = f.tweet.as_ref().map_or(0, |t| t.text.len() + 512) + id.len();
+                        let ttl = if f.tweet.is_some() { 24 * HOUR } else { app.tweets.ttl(None) };
+                        app.tweets.put(id, f.tweet.clone(), size, ttl);
+                        (f.tweet, f.bytes)
+                    })
+                })
+                .collect();
+            for j in jobs {
+                let (t, b) = j.join().unwrap_or((None, 0));
+                got.push(t);
+                bytes += b;
+            }
+        });
+    }
+    (got, bytes)
 }
 
 fn is_image(ct: &str) -> bool {
