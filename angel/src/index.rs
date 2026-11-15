@@ -177,16 +177,25 @@ fn story_url(page: &Url, href: &str) -> Option<Url> {
     Some(u)
 }
 
+/// Longest section name from an h4-h6.  Sites use small headings for
+/// both section titles (Bongino's "SWAMP WATCH") and card titles; a
+/// short limit keeps the second out.
+const MINOR_SECTION_MAX: usize = 40;
+
 /// A heading that names a section rather than being a headline.
-fn section_name(h: &NodeRef) -> Option<String> {
+/// `minor` is an h4-h6.
+fn section_name(h: &NodeRef, minor: bool) -> Option<String> {
     let has_story_link = h
         .descendants_it()
         .any(|d| d.has_name("a") && is_headline_text(&one_line(&d.text())));
-    if has_story_link {
+    let t = one_line(&h.text());
+    // A heading inside a link is that link's headline, unless it is
+    // short (a section title linking to the section's page).
+    if has_story_link || (is_headline_text(&t) && h.ancestors_it(None).any(|a| a.has_name("a"))) {
         return None;
     }
-    let t = one_line(&h.text());
-    if t.is_empty() || t.len() > 60 {
+    let max = if minor { MINOR_SECTION_MAX } else { 60 };
+    if t.is_empty() || t.len() > max {
         return None;
     }
     Some(t)
@@ -210,8 +219,9 @@ pub fn headlines(doc: &Document, page: &Url) -> Index {
         }
         let name = n.node_name().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         match name.as_str() {
-            "h1" | "h2" | "h3" => {
-                if let Some(s) = section_name(&n)
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let minor = !matches!(name.as_str(), "h1" | "h2" | "h3");
+                if let Some(s) = section_name(&n, minor)
                     && !in_furniture(&n) {
                         section = Some(s);
                     }
@@ -305,6 +315,24 @@ mod tests {
         assert_eq!(ix.sections[0].heads[0].text, "Senate passes the big bill after a long, long night");
         assert_eq!(ix.sections[1].name.as_deref(), Some("World"));
         assert_eq!(ix.sections[1].heads[0].url.as_str(), "https://other.org/2026/story-about-things");
+    }
+
+    #[test]
+    fn minor_sections() {
+        let html = r#"<body>
+          <h4 class="title">SWAMP WATCH</h4>
+          <a href="/2026/11/10/one">Senate passes the big bill after long night</a>
+          <a href="/2026/11/10/two"><h6>Video of a thing that happened in the Senate</h6></a>
+          <a href="/politics"><h2>Politics</h2></a>
+          <h5>A card title set as a small heading, much too long for a section</h5>
+          <a href="/2026/11/10/three">House follows with its own version of the bill</a>
+        </body>"#;
+        let page = Url::parse("https://www.example.com/").unwrap();
+        let ix = headlines(&Document::from(html), &page);
+        assert_eq!(ix.sections.len(), 2);
+        assert_eq!(ix.sections[0].name.as_deref(), Some("SWAMP WATCH"));
+        assert_eq!(ix.sections[0].heads.len(), 2);
+        assert_eq!(ix.sections[1].name.as_deref(), Some("Politics"));
     }
 }
 
