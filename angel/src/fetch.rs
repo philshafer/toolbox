@@ -174,6 +174,8 @@ pub struct Fetcher {
     agent: Agent,
     /// Shared by every client: the household is one "browser".
     jar: Arc<Jar>,
+    /// Overall time limit per request, tighter than the agent's.
+    timeout: Option<Duration>,
 }
 
 fn make_agent(user_agent: &str, allow_private: bool) -> Agent {
@@ -257,7 +259,17 @@ fn is_redirect(status: u16) -> bool {
 
 impl Fetcher {
     pub fn new(user_agent: &str, allow_private: bool) -> Fetcher {
-        Fetcher { agent: make_agent(user_agent, allow_private), jar: Arc::new(Mutex::new(CookieStore::default())) }
+        Fetcher {
+            agent: make_agent(user_agent, allow_private),
+            jar: Arc::new(Mutex::new(CookieStore::default())),
+            timeout: None,
+        }
+    }
+
+    /// The same fetcher (and jar) with a tighter time limit for each
+    /// request.
+    pub fn with_timeout(&self, d: Duration) -> Fetcher {
+        Fetcher { timeout: Some(d), ..self.clone() }
     }
 
     /// The unexpired cookies, session ones included, as JSON, for
@@ -342,6 +354,9 @@ impl Fetcher {
             }
             if let Some(c) = cookie_header(jar, &cur) {
                 req = req.header("Cookie", c);
+            }
+            if let Some(d) = self.timeout {
+                req = req.config().timeout_global(Some(d)).build();
             }
             let resp = req.call().map_err(classify)?;
             store_cookies(jar, &cur, &resp);
