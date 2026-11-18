@@ -12,6 +12,10 @@
 //!
 //! Embedded X posts become cards in the pre-clean pass; with network
 //! access (`Net`), the article's cards are then filled in from X.
+//!
+//! `Mode::Page` is the other view: the page itself, quieted
+//! (`quiet`), falling back to the reader when the page has next to no
+//! text of its own (one built by script).
 
 use std::fs;
 use std::process::ExitCode;
@@ -22,13 +26,16 @@ use url::Url;
 
 use crate::extract::{self, MIN_TEXT, Outcome};
 use crate::pages::{self, Alt, ArticleView};
-use crate::{charset, clean, embedded, index, rewrite, sanitize, tweet};
+use crate::{charset, clean, embedded, index, quiet, rewrite, sanitize, tracker, tweet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
+    /// Reader view: article or headlines, as the page looks.
     Auto,
     Article,
     Headlines,
+    /// Page view: the page's own layout, without the noise.
+    Page,
 }
 
 pub struct Rendered {
@@ -74,7 +81,7 @@ fn parse(html: &str, url: &Url) -> Parsed {
         .select("meta[property=\"og:image\"]")
         .attr("content")
         .and_then(|s| url.join(s.trim()).ok())
-        .filter(|u| u.host_str().is_some_and(|h| !clean::is_tracker_host(h)))
+        .filter(|u| !tracker::is_tracker(u))
         .map(|u| u.to_string());
     let emb = embedded::gather(&doc, url);
     clean::preclean(&doc, url);
@@ -83,9 +90,32 @@ fn parse(html: &str, url: &Url) -> Parsed {
     Parsed { title, site, lead, emb, ix, art }
 }
 
-pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, net: Option<&Net>) -> Rendered {
+/// Fewest characters of text a page view needs; less means the page
+/// is built by script, and the reader does better from its embedded
+/// data.
+const MIN_PAGE_TEXT: usize = 200;
+
+/// `links` is the path word the page's links go back through (read,
+/// reader, page).
+pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, net: Option<&Net>, links: &str) -> Rendered {
     let html = charset::decode(body, content_type);
-    let p = parse(&html, url);
+    if mode == Mode::Page {
+        let q = quiet::quiet(&html, url, links);
+        if q.text_chars >= MIN_PAGE_TEXT {
+            return Rendered { html: q.html, kind: "page", info: format!("page {}", q.info) };
+        }
+        let mut r = reader(&html, url, Mode::Auto, net, links);
+        if r.kind != "fallback" {
+            r.info = format!("{} page-text={}", r.info, q.text_chars);
+            return r;
+        }
+        return Rendered { html: q.html, kind: "page", info: format!("page {}", q.info) };
+    }
+    reader(&html, url, mode, net, links)
+}
+
+fn reader(html: &str, url: &Url, mode: Mode, net: Option<&Net>, links: &str) -> Rendered {
+    let p = parse(html, url);
 
     let art_len = match &p.art {
         Outcome::Article(a) => a.text_len,
@@ -110,13 +140,13 @@ pub fn render(body: &[u8], content_type: &str, url: &Url, mode: Mode, net: Optio
 
     let want_heads = match mode {
         Mode::Headlines => p.ix.count > 0,
-        Mode::Article => false,
+        Mode::Article | Mode::Page => false,
         Mode::Auto => looks_index,
     };
     let mut r = if want_heads {
-        headlines_page(&p, url)
+        headlines_page(&p, url, links)
     } else {
-        article_chain(p, url, net)
+        article_chain(p, url, net, links)
     };
     // article_chain leaves its own notes (tweet counts) in r.info.
     r.info = format!("{} {info}{}", r.kind, r.info);
@@ -141,7 +171,7 @@ fn is_front(url: &Url) -> bool {
     }
 }
 
-fn headlines_page(p: &Parsed, url: &Url) -> Rendered {
+fn headlines_page(p: &Parsed, url: &Url, links: &str) -> Rendered {
     let mut list = String::new();
     let page_key = index::site_key(url.host_str().unwrap_or(""));
     for s in &p.ix.sections {
@@ -164,7 +194,7 @@ fn headlines_page(p: &Parsed, url: &Url) -> Rendered {
         }
         list.push_str("</ul>\n");
     }
-    let content = sanitize::clean(&list, url);
+    let content = sanitize::clean(&list, url, links);
     let title = p.title.as_deref().or(p.site.as_deref()).unwrap_or(url.host_str().unwrap_or(""));
     let alt = Alt { label: "view as article", href: rewrite::mode_url("article", url) };
     Rendered { html: pages::headlines(url, title, &content, Some(alt)), kind: "headlines", info: String::new() }
@@ -197,19 +227,19 @@ fn heads_alt(p: &Parsed, url: &Url) -> Option<Alt> {
 }
 
 /// Fill in the X cards, then sanitize; the note is for the log.
-fn finish(content: &str, base: &Url, net: Option<&Net>) -> (String, String) {
+fn finish(content: &str, base: &Url, net: Option<&Net>, links: &str) -> (String, String) {
     let (html, cards, filled) = tweet::enrich(content, net.map(|n| n.tweets));
     let note = if cards > 0 { format!(" tweets={filled}/{cards}") } else { String::new() };
-    (sanitize::clean(&html, base), note)
+    (sanitize::clean(&html, base, links), note)
 }
 
-fn article_chain(p: Parsed, url: &Url, net: Option<&Net>) -> Rendered {
+fn article_chain(p: Parsed, url: &Url, net: Option<&Net>, links: &str) -> Rendered {
     let alt = heads_alt(&p, url);
     let jsonld = p.emb.article_body.as_deref().filter(|b| embedded::text_len(b) >= MIN_TEXT);
 
     if let Outcome::Article(a) = &p.art
         && jsonld.is_none_or(|b| embedded::text_len(b) < a.text_len * 2) {
-            let (content, info) = finish(&with_lead(&a.content, p.lead.as_deref()), url, net);
+            let (content, info) = finish(&with_lead(&a.content, p.lead.as_deref()), url, net, links);
             let html = pages::article(&ArticleView {
                 orig: url,
                 title: &a.title,
@@ -229,7 +259,7 @@ fn article_chain(p: Parsed, url: &Url, net: Option<&Net>) -> Rendered {
     let title = title.or(p.title.clone()).unwrap_or_else(|| url.host_str().unwrap_or("").to_string());
 
     if let Some(body) = jsonld {
-        let content = sanitize::clean(&with_lead(&embedded::body_html(body), p.lead.as_deref()), url);
+        let content = sanitize::clean(&with_lead(&embedded::body_html(body), p.lead.as_deref()), url, links);
         let html = pages::article(&ArticleView {
             orig: url,
             title: &title,
@@ -248,7 +278,7 @@ fn article_chain(p: Parsed, url: &Url, net: Option<&Net>) -> Rendered {
             let q = parse(&html, &final_url);
             if let Outcome::Article(a) = &q.art {
                 let lead = q.lead.as_deref().or(p.lead.as_deref());
-                let (content, info) = finish(&with_lead(&a.content, lead), &final_url, Some(net));
+                let (content, info) = finish(&with_lead(&a.content, lead), &final_url, Some(net), links);
                 let html = pages::article(&ArticleView {
                     orig: url,
                     title: &a.title,
@@ -309,12 +339,13 @@ pub fn render_file(file: &str, url: Option<&str>, mode: Mode, explain: bool, ben
         }
     };
     let ct = header_content_type(&format!("{stem}.headers")).unwrap_or_default();
-    let r = render(&body, &ct, &url, mode, None);
+    let links = if mode == Mode::Page { "page" } else { "read" };
+    let r = render(&body, &ct, &url, mode, None, links);
     if bench > 0 {
         let mut ms: Vec<f64> = (0..bench)
             .map(|_| {
                 let t = Instant::now();
-                std::hint::black_box(render(&body, &ct, &url, mode, None));
+                std::hint::black_box(render(&body, &ct, &url, mode, None, links));
                 t.elapsed().as_secs_f64() * 1000.0
             })
             .collect();
