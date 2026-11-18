@@ -10,6 +10,56 @@ use crate::sitelist;
 pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'self'; \
                        base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// The page view's policy: the page's own (rewritten) inline style
+/// is allowed, still no script and nothing from other origins.
+pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+                            font-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Added last to every page-view page.
+pub const PAGE_CSS_PATH: &str = "/angel-page.css";
+
+/// Stops CSS motion (animations end at once on their last frame,
+/// transitions are instant) and styles the bar, which is scoped by its
+/// id and reset so the page's own CSS does not reach it.
+pub const PAGE_CSS: &str = r#"
+*, *::before, *::after {
+  animation-duration: .01ms !important; animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0s !important; transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+#angel-bar, #angel-bar * { all: revert; }
+#angel-bar {
+  all: initial; display: block; position: relative; z-index: 2147483647;
+  box-sizing: border-box; width: 100%; margin: 0; padding: .35rem .8rem;
+  background: #f0eee8; color: #6b6860; border-bottom: 1px solid #dedbd2;
+  font: .85rem/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; text-align: left;
+}
+#angel-bar a { color: #1f4e8c; text-decoration: none; margin-right: .8em; }
+#angel-bar a:hover { text-decoration: underline; }
+#angel-bar .home { font-weight: bold; color: inherit; }
+#angel-bar .site, #angel-bar .age { margin-right: .8em; }
+/* Video cards (quiet::play_links): the image links to the player.
+   Zero specificity, so a site's own position (absolute, say) stays. */
+:where(.angel-play-host) { position: relative; }
+a.angel-play { position: absolute; inset: 0; z-index: 3; display: block; }
+a.angel-play::before {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 3.4rem; height: 3.4rem; margin: -1.7rem 0 0 -1.7rem;
+  border-radius: 50%; background: rgba(0, 0, 0, .62); box-shadow: 0 0 0 2px rgba(255, 255, 255, .85);
+}
+a.angel-play::after {
+  content: ""; position: absolute; left: 50%; top: 50%; margin: -.75rem 0 0 -.4rem;
+  border-style: solid; border-width: .75rem 0 .75rem 1.25rem;
+  border-color: transparent transparent transparent #fff;
+}
+a.angel-play:hover::before { background: rgba(0, 0, 0, .8); }
+@media (prefers-color-scheme: dark) {
+  #angel-bar { background: #23221f; color: #9a968c; border-bottom-color: #3a3833; }
+  #angel-bar a { color: #8db4ea; }
+}
+"#;
+
 pub const CSS: &str = r#"
 :root {
   --fg: #1d1d1b; --bg: #fbfaf7; --muted: #6b6860; --rule: #dedbd2;
@@ -157,6 +207,14 @@ fn site_bar(orig: &Url, alt: Option<&Alt>) -> String {
     )
 }
 
+/// The bar at the top of a page-view page.
+pub fn page_bar(orig: &Url) -> String {
+    format!(
+        "<div id=\"angel-bar\"><a class=\"home\" href=\"/\">angel</a>{}</div>",
+        site_bar(orig, None)
+    )
+}
+
 pub struct ArticleView<'a> {
     pub orig: &'a Url,
     pub title: &'a str,
@@ -210,8 +268,9 @@ pub fn fallback(orig: &Url, title: Option<&str>, why: &str, alt: Option<Alt>) ->
     shell(t, &site_bar(orig, alt.as_ref()), &body)
 }
 
-/// The bar slot's contents: reload (with the age of a cached copy)
-/// and add or remove this site.
+/// The bar slot's contents: reload (with the age of a cached copy),
+/// the other view (`switch`: label and address, or None when the page
+/// view fell back to the reader) and add or remove this site.
 /// `clear_href` forgets the site's cookies; `cookies` is how many
 /// Angel holds for it (shown on hover).
 pub fn bar_slot(
@@ -221,9 +280,16 @@ pub fn bar_slot(
     age: Option<&str>,
     orig: &Url,
     listed: bool,
+    switch: Option<(&str, &str)>,
 ) -> String {
     let age = age.map(|a| format!(" <span class=\"age\">cached {}</span>", esc(a))).unwrap_or_default();
     let (verb, label) = if listed { ("remove", "remove site") } else { ("add", "add site") };
+    let view = match switch {
+        Some((label, href)) => format!("<a class=\"view\" href=\"{}\">{}</a>", esc(href), esc(label)),
+        None => "<span class=\"view\" title=\"too little text without scripts; showing the reader view\">\
+                 no page view</span>"
+            .to_string(),
+    };
     let held = match cookies {
         1 => "1 cookie".to_string(),
         n => format!("{n} cookies"),
@@ -231,6 +297,7 @@ pub fn bar_slot(
     format!(
         " <a class=\"reload\" href=\"{}\">reload</a>{age} \
          <a class=\"clear\" href=\"{}\" title=\"forget this site's cookies ({held})\">clear</a> \
+         {view} \
          <a class=\"list\" href=\"/{verb}/{}\">{label}</a>",
         esc(reload_href),
         esc(clear_href),
