@@ -3,6 +3,11 @@
 //! WebP animation flag), never by extension.  Animated images are
 //! dropped or, with `--animated=first-frame`, re-encoded as a PNG of
 //! frame one.
+//!
+//! SVG (for the page view's logos and icons) is kept unless it
+//! animates (SMIL `<animate>`/`<set>` or CSS `@keyframes`); it is
+//! never re-encoded, and the server sends it with a policy that runs
+//! nothing in it.
 
 use std::io::Cursor;
 
@@ -19,6 +24,7 @@ pub enum Kind {
     Jpeg,
     Webp,
     Avif,
+    Svg,
 }
 
 impl Kind {
@@ -29,6 +35,7 @@ impl Kind {
             Kind::Jpeg => "image/jpeg",
             Kind::Webp => "image/webp",
             Kind::Avif => "image/avif",
+            Kind::Svg => "image/svg+xml",
         }
     }
 }
@@ -46,16 +53,23 @@ pub const BLANK_GIF: &[u8] = &[
     0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
 
-pub fn filter(body: Vec<u8>, animated: Animated) -> Verdict {
+/// `small`: keep small images (the page view's icons), dropping only
+/// pixels; otherwise anything under 64x64 or a few pixels thin goes.
+pub fn filter(body: Vec<u8>, animated: Animated, small: bool) -> Verdict {
     let Some(kind) = sniff(&body) else {
         return Verdict::Drop("not an image");
     };
-    if let Some((w, h)) = dimensions(kind, &body)
-        && ((w < 64 && h < 64) || w <= 4 || h <= 4) {
+    if let Some((w, h)) = dimensions(kind, &body) {
+        let tiny = if small { w <= 2 && h <= 2 } else { (w < 64 && h < 64) || w <= 4 || h <= 4 };
+        if tiny {
             return Verdict::Drop("tiny");
         }
+    }
     if !is_animated(kind, &body) {
         return Verdict::Keep { body, mime: kind.mime() };
+    }
+    if kind == Kind::Svg {
+        return Verdict::Drop("animated");
     }
     match animated {
         Animated::Drop => Verdict::Drop("animated"),
@@ -77,9 +91,28 @@ pub fn sniff(b: &[u8]) -> Option<Kind> {
         Some(Kind::Webp)
     } else if b.len() >= 12 && &b[4..8] == b"ftyp" && (&b[8..12] == b"avif" || &b[8..12] == b"avis") {
         Some(Kind::Avif)
+    } else if is_svg(b) {
+        Some(Kind::Svg)
     } else {
         None
     }
+}
+
+/// How far into a file to look for the `<svg` root (past an XML
+/// declaration, comments and a doctype).
+const SVG_HEAD: usize = 4096;
+
+fn is_svg(b: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&b[..b.len().min(SVG_HEAD)]).to_ascii_lowercase();
+    let t = head.trim_start_matches('\u{feff}').trim_start();
+    (t.starts_with("<svg") || t.starts_with("<?xml") || t.starts_with("<!--") || t.starts_with("<!doctype svg"))
+        && t.contains("<svg")
+        && !t.contains("<html")
+}
+
+fn svg_animates(b: &[u8]) -> bool {
+    let low = String::from_utf8_lossy(b).to_ascii_lowercase();
+    ["<animate", "<set ", "<set>", "@keyframes", "<set\n", "<set\t"].iter().any(|m| low.contains(m))
 }
 
 fn be16(b: &[u8], i: usize) -> Option<u32> {
@@ -108,7 +141,7 @@ pub fn dimensions(kind: Kind, b: &[u8]) -> Option<(u32, u32)> {
             }
             _ => None,
         },
-        Kind::Avif => None,
+        Kind::Avif | Kind::Svg => None,
     }
 }
 
@@ -139,6 +172,7 @@ pub fn is_animated(kind: Kind, b: &[u8]) -> bool {
         Kind::Webp => b.get(12..16) == Some(b"VP8X") && b.get(20).is_some_and(|f| f & 0x02 != 0),
         Kind::Avif => b.get(8..12) == Some(b"avis"),
         Kind::Jpeg => false,
+        Kind::Svg => svg_animates(b),
     }
 }
 
@@ -232,6 +266,19 @@ mod tests {
     }
 
     #[test]
+    fn svg() {
+        let logo = b"<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0h9\"/></svg>";
+        assert_eq!(sniff(logo), Some(Kind::Svg));
+        assert!(matches!(filter(logo.to_vec(), Animated::Drop, false), Verdict::Keep { mime: "image/svg+xml", .. }));
+        let spin = b"<svg><circle r=\"4\"><animate attributeName=\"r\" values=\"4;8\"/></circle></svg>";
+        assert!(matches!(filter(spin.to_vec(), Animated::FirstFrame, false), Verdict::Drop("animated")));
+        let css = b"<svg><style>@keyframes s{to{opacity:0}}</style></svg>";
+        assert!(is_animated(Kind::Svg, css));
+        assert_eq!(sniff(b"<!DOCTYPE html><html><svg></svg></html>"), None);
+        assert_eq!(sniff(b"<p>no</p>"), None);
+    }
+
+    #[test]
     fn gif_animation() {
         assert_eq!(gif_frames(&gif(200, 100, 1)), 1);
         assert_eq!(gif_frames(&gif(200, 100, 3)), 2);
@@ -241,11 +288,15 @@ mod tests {
 
     #[test]
     fn verdicts() {
-        assert!(matches!(filter(gif(200, 100, 1), Animated::Drop), Verdict::Keep { mime: "image/gif", .. }));
-        assert!(matches!(filter(gif(200, 100, 2), Animated::Drop), Verdict::Drop("animated")));
-        assert!(matches!(filter(gif(200, 100, 2), Animated::FirstFrame), Verdict::Keep { mime: "image/png", .. }));
-        assert!(matches!(filter(BLANK_GIF.to_vec(), Animated::Drop), Verdict::Drop("tiny")));
-        assert!(matches!(filter(b"<html>".to_vec(), Animated::Drop), Verdict::Drop("not an image")));
+        assert!(matches!(filter(gif(200, 100, 1), Animated::Drop, false), Verdict::Keep { mime: "image/gif", .. }));
+        assert!(matches!(filter(gif(200, 100, 2), Animated::Drop, false), Verdict::Drop("animated")));
+        assert!(matches!(filter(gif(200, 100, 2), Animated::FirstFrame, false), Verdict::Keep { mime: "image/png", .. }));
+        assert!(matches!(filter(BLANK_GIF.to_vec(), Animated::Drop, false), Verdict::Drop("tiny")));
+        // The page view keeps icons, not pixels.
+        assert!(matches!(filter(gif(20, 20, 1), Animated::Drop, false), Verdict::Drop("tiny")));
+        assert!(matches!(filter(gif(20, 20, 1), Animated::Drop, true), Verdict::Keep { .. }));
+        assert!(matches!(filter(BLANK_GIF.to_vec(), Animated::Drop, true), Verdict::Drop("tiny")));
+        assert!(matches!(filter(b"<html>".to_vec(), Animated::Drop, false), Verdict::Drop("not an image")));
     }
 
     #[test]
