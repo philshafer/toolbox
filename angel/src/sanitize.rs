@@ -7,8 +7,11 @@ use url::Url;
 
 use crate::rewrite;
 
-pub fn clean(html: &str, base: &Url) -> String {
+/// `view` is the path word links go back through (see
+/// `rewrite::link`).
+pub fn clean(html: &str, base: &Url, view: &str) -> String {
     let base = base.clone();
+    let view = view.to_string();
     let mut b = ammonia::Builder::default();
     b.add_tags(&["figure", "figcaption", "picture", "section", "article", "time"])
         .add_tag_attributes("img", &["src", "alt", "title"])
@@ -23,7 +26,7 @@ pub fn clean(html: &str, base: &Url) -> String {
         .strip_comments(true)
         .attribute_filter(move |el, attr, value| -> Option<Cow<'_, str>> {
             match (el, attr) {
-                ("a", "href") => rewrite::link(&base, value).map(Cow::Owned),
+                ("a", "href") => rewrite::link(&base, value, &view).map(Cow::Owned),
                 ("img", "src") => rewrite::image(&base, value).map(Cow::Owned),
                 _ => Some(Cow::Borrowed(value)),
             }
@@ -44,6 +47,7 @@ mod tests {
              <img src=\"/i.png\" width=900 alt=pic>\
              <script>bad()</script><iframe src=\"//e\"></iframe></p>",
             &base,
+            "read",
         );
         assert_eq!(
             out,
