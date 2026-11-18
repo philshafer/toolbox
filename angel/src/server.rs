@@ -19,10 +19,11 @@ use crate::fetch::{self, FetchError, Fetcher};
 use crate::image::{self, Verdict};
 use crate::render::Mode;
 use crate::sitelist::{self, SiteList};
-use crate::sites::Sites;
+use crate::sites::{self, Sites};
 use crate::stats::{self, Row, Stat, Stats};
 use crate::tweet::{self, Tweet};
-use crate::{Opts, clean, pages, render, rewrite, target};
+use crate::tracker::Trackers;
+use crate::{Opts, charset, css, pages, quiet, render, rewrite, target, tracker};
 
 struct App {
     opts: Opts,
@@ -33,6 +34,7 @@ struct App {
     tweets: Cache<Option<Tweet>>,
     list: SiteList,
     sites: Sites,
+    trackers: Trackers,
     stats: Stats,
 }
 
@@ -45,23 +47,25 @@ struct Req {
     origin: Option<String>,
     referer: Option<String>,
     fetch_site: Option<String>,
+    fetch_dest: Option<String>,
     /// POST body (form data), capped at `BODY_LIMIT`.
     body: Vec<u8>,
 }
 
 const BODY_LIMIT: u64 = 16 * 1024;
 
-/// A cached `/read/` result.
+/// A cached page result.
 enum Page {
-    /// Rendered HTML (bar slot still unfilled), the render info, and
-    /// the page's final URL (after redirects).
-    Html { html: String, info: String, orig: Url },
+    /// Rendered HTML (bar slot still unfilled), the render info, the
+    /// page's final URL (after redirects), and whether it is the page
+    /// view (rather than the reader).
+    Html { html: String, info: String, orig: Url, page: bool },
     /// Not HTML: send the browser to the original.
     Redirect { to: String, note: String },
 }
 
-/// A cached `/img/` result, including drops and upstream failures so
-/// they are not fetched again.
+/// A cached `/img/`, `/css/` or `/font/` result, including drops and
+/// upstream failures so they are not fetched again.
 struct Img {
     status: u16,
     mime: &'static str,
@@ -130,12 +134,14 @@ pub fn run(opts: Opts) -> Result<(), String> {
         tweets: Cache::new(8 * MIB, min, 7 * 24 * HOUR),
         list: SiteList::open(opts.list.clone()),
         sites: Sites::open(opts.sites.clone()),
+        trackers: Trackers::open(opts.trackers.clone()),
         stats: Stats::new(opts.stats_size, opts.log.as_deref())?,
         opts,
     });
     let n = app.list.with(|l| l.entries().count());
     eprintln!("angel: site list {} ({n} entries)", app.list.path().display());
     eprintln!("angel: site settings {} ({} sites)", app.sites.path().display(), app.sites.count());
+    eprintln!("angel: trackers {} ({} added)", app.trackers.path().display(), app.trackers.count());
     if let Some(jar) = app.opts.cookie_jar.clone() {
         match fs::read(&jar) {
             Ok(b) => match app.fetcher.load_cookies(&b) {
@@ -234,6 +240,7 @@ fn is_loopback(ip: IpAddr) -> bool {
 
 fn serve(app: &App, mut rq: Request) {
     let start = Instant::now();
+    app.trackers.refresh();
     let client: Option<SocketAddr> = rq.remote_addr().copied();
     let method = rq.method().clone();
     let path = rq.url().to_string();
@@ -247,6 +254,7 @@ fn serve(app: &App, mut rq: Request) {
         origin: header("Origin"),
         referer: header("Referer"),
         fetch_site: header("Sec-Fetch-Site"),
+        fetch_dest: header("Sec-Fetch-Dest"),
         body: Vec::new(),
     };
 
@@ -298,16 +306,22 @@ fn kind(target: &str) -> &'static str {
     match word {
         "" => "front",
         "read" => "read",
+        "reader" => "reader",
+        "page" => "page",
         "article" => "article",
         "headlines" => "headlines",
         "reload" => "reload",
         "clear" => "clear",
         "img" => "img",
+        "page-img" => "page-img",
+        "css" => "css",
+        "font" => "font",
+        "no-post" => "no-post",
         "add" => "add",
         "remove" => "remove",
         "list" => "list",
         "stats" => "stats",
-        "angel.css" => "css",
+        "angel.css" | "angel-page.css" => "static",
         _ => "other",
     }
 }
@@ -320,9 +334,11 @@ fn build(r: Reply) -> Response<Cursor<Vec<u8>>> {
         }
     };
     add("Content-Type", r.content_type);
-    add("Content-Security-Policy", pages::CSP);
-    add("X-Content-Type-Options", "nosniff");
     let has = |name: &str| r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    if !has("Content-Security-Policy") {
+        add("Content-Security-Policy", pages::CSP);
+    }
+    add("X-Content-Type-Options", "nosniff");
     let (cache, referrer) = (has("Cache-Control"), has("Referrer-Policy"));
     for (k, v) in &r.headers {
         add(k, v);
@@ -347,23 +363,33 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
             }
             "/add" => add_post(app, &req.body),
             "/remove" => remove_post(app, &req.body),
+            quiet::NO_POST => no_post(),
             _ => Reply::error(405, "POST is only for /add and /remove.", None),
         };
     }
 
-    for mode in [Mode::Auto, Mode::Article, Mode::Headlines] {
-        if let Some(rest) = raw.strip_prefix(&format!("/{}/", mode_name(mode))) {
-            return read(app, rest, mode);
+    for word in VIEWS {
+        if let Some(rest) = raw.strip_prefix(&format!("/{word}/")) {
+            return read(app, rest, word);
         }
-        if let Some(rest) = raw.strip_prefix(&format!("/reload/{}/", mode_name(mode))) {
-            return reload(app, rest, mode);
+        if let Some(rest) = raw.strip_prefix(&format!("/reload/{word}/")) {
+            return reload(app, rest, word);
         }
-        if let Some(rest) = raw.strip_prefix(&format!("/clear/{}/", mode_name(mode))) {
-            return clear(app, req, rest, mode);
+        if let Some(rest) = raw.strip_prefix(&format!("/clear/{word}/")) {
+            return clear(app, req, rest, word);
         }
     }
     if let Some(rest) = raw.strip_prefix("/img/") {
-        return image(app, rest);
+        return proxied(app, rest, Sub::Image);
+    }
+    if let Some(rest) = raw.strip_prefix("/page-img/") {
+        return proxied(app, rest, Sub::PageImage);
+    }
+    if let Some(rest) = raw.strip_prefix("/css/") {
+        return proxied(app, rest, Sub::Sheet);
+    }
+    if let Some(rest) = raw.strip_prefix("/font/") {
+        return proxied(app, rest, Sub::Font);
     }
     if let Some(rest) = raw.strip_prefix("/add/") {
         return add_get(app, rest);
@@ -408,12 +434,14 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
             let rows = app.stats.rows(if all { None } else { client });
             Reply::html(200, pages::stats(&stats::body(&rows, all, admin)))
         }
-        "/angel.css" => {
-            let mut r = Reply::html(200, pages::CSS.to_string());
+        "/angel.css" | pages::PAGE_CSS_PATH => {
+            let css = if path == "/angel.css" { pages::CSS } else { pages::PAGE_CSS };
+            let mut r = Reply::html(200, css.to_string());
             r.content_type = "text/css; charset=utf-8";
             r.headers.push(("Cache-Control", "max-age=3600".into()));
             r
         }
+        quiet::NO_POST => no_post(),
         _ => Reply::error(404, "Nothing here.", None),
     }
 }
@@ -435,36 +463,76 @@ fn is_html(ct: &str) -> bool {
 
 const HTML_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
-/// The path word for a mode: `/read/`, `/article/`, `/headlines/`.
-fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Auto => "read",
-        Mode::Article => "article",
-        Mode::Headlines => "headlines",
+/// The first words of page addresses.  `/read/` is the default view
+/// (the site's `view` setting, else `--view`); `/reader/` and
+/// `/page/` pick one; `/article/` and `/headlines/` force a reader
+/// rendering.
+const VIEWS: [&str; 5] = ["read", "reader", "page", "article", "headlines"];
+
+/// What a page address's first word shows for `url`.
+fn resolve(app: &App, word: &str, url: &Url) -> Mode {
+    match word {
+        "read" => app.sites.for_host(url.host_str().unwrap_or("")).view.unwrap_or(app.opts.view),
+        "page" => Mode::Page,
+        "article" => Mode::Article,
+        "headlines" => Mode::Headlines,
+        _ => Mode::Auto,
     }
 }
 
-fn page_key(mode: Mode, url: &Url) -> String {
-    format!("{} {url}", mode_name(mode))
+/// The word a page's links keep: following a link stays in the view
+/// the user picked (the default, page or reader).
+fn links_word(word: &str) -> &'static str {
+    match word {
+        "read" => "read",
+        "page" => "page",
+        _ => "reader",
+    }
 }
 
-/// `/reload/<mode>/<url>`: forget the cached copy, then send the
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Auto => "reader",
+        Mode::Article => "article",
+        Mode::Headlines => "headlines",
+        Mode::Page => "page",
+    }
+}
+
+/// The links in a page differ by address word, so it is in the key,
+/// with the rendering (which for `/read/` can change with settings).
+fn page_key(word: &str, mode: Mode, url: &Url) -> String {
+    format!("{word}:{} {url}", mode_label(mode))
+}
+
+/// `/reload/<view>/<url>`: forget the cached copy, then send the
 /// browser to the normal address, which fetches a fresh one.
-fn reload(app: &App, rest: &str, mode: Mode) -> Reply {
+fn reload(app: &App, rest: &str, word: &str) -> Reply {
     let url = match target::from_path(rest) {
         Ok(u) => u,
         Err(e) => return Reply::error(400, &e, None),
     };
-    app.pages.remove(&page_key(mode, &url));
-    Reply::redirect(&rewrite::mode_url(mode_name(mode), &url)).note("reload")
+    app.pages.remove(&page_key(word, resolve(app, word, &url), &url));
+    Reply::redirect(&rewrite::mode_url(word, &url)).note("reload")
 }
 
-/// `/clear/<mode>/<url>`: forget the shared jar's cookies for the
+/// Where a page view form that would POST goes.
+fn no_post() -> Reply {
+    Reply::error(
+        403,
+        "Angel does not send forms on to sites.  Open the original page to use this one.",
+        None,
+    )
+}
+
+/// `/clear/<view>/<url>`: forget the shared jar's cookies for the
 /// page's site (its registrable domain and every name under it).  A
 /// GET, like the bar's other links; a link from another site is
-/// refused, since it would be clearing cookies behind the user's back.
-fn clear(app: &App, req: &Req, rest: &str, mode: Mode) -> Reply {
-    if req.fetch_site.as_deref() == Some("cross-site") {
+/// refused, since it would be clearing cookies behind the user's back,
+/// and so is anything but a page load (an image or stylesheet address
+/// that a page view page managed to point here).
+fn clear(app: &App, req: &Req, rest: &str, word: &str) -> Reply {
+    if req.fetch_site.as_deref() == Some("cross-site") || req.fetch_dest.as_deref().is_some_and(|d| d != "document") {
         return Reply::error(403, "Clearing cookies has to start from Angel's own pages.", None);
     }
     let url = match target::from_path(rest) {
@@ -473,7 +541,7 @@ fn clear(app: &App, req: &Req, rest: &str, mode: Mode) -> Reply {
     };
     // The cached page knows where redirects ended up (bbc.com goes to
     // www.bbc.com); its site is the one whose cookies matter.
-    let orig = match app.pages.get(&page_key(mode, &url)).as_ref().map(|h| &*h.val) {
+    let orig = match app.pages.get(&page_key(word, resolve(app, word, &url), &url)).as_ref().map(|h| &*h.val) {
         Some(Page::Html { orig, .. }) => orig.clone(),
         _ => url.clone(),
     };
@@ -481,38 +549,61 @@ fn clear(app: &App, req: &Req, rest: &str, mode: Mode) -> Reply {
     let site = sitelist::registrable(host);
     let n = app.fetcher.clear_cookies(host);
     let fixed = !app.sites.for_host(host).cookies.is_empty();
-    let here = rewrite::mode_url(mode_name(mode), &url);
+    let here = rewrite::mode_url(word, &url);
     Reply::html(200, pages::cleared(&site, n, fixed, &here, &format!("/reload{here}"))).note(format!("cleared={n} {site}"))
 }
 
-fn read(app: &App, rest: &str, mode: Mode) -> Reply {
+fn read(app: &App, rest: &str, word: &str) -> Reply {
     let url = match target::from_path(rest) {
         Ok(u) => u,
         Err(e) => return Reply::error(400, &e, None),
     };
-    let key = page_key(mode, &url);
+    let mode = resolve(app, word, &url);
+    let key = page_key(word, mode, &url);
     let mut st = Stat { site: url.host_str().map(sitelist::registrable), ..Stat::default() };
     let (page, age) = match app.pages.get(&key) {
         Some(hit) => {
             st.cache_hit = true;
             (hit.val, Some(hit.age))
         }
-        None => match fetch_page(app, &url, mode, &mut st) {
+        None => match fetch_page(app, &url, mode, links_word(word), &mut st) {
             Ok((page, size, ttl)) => (app.pages.put(&key, page, size, ttl), None),
             Err(reply) => return reply.stat(st),
         },
     };
     let cached = age.map(|a| format!(" cache=hit age={}s", a.as_secs())).unwrap_or_default();
     match &*page {
-        Page::Html { html, info, orig } => {
-            let here = rewrite::mode_url(mode_name(mode), &url);
+        Page::Html { html, info, orig, page } => {
+            let here = rewrite::mode_url(word, &url);
             let (reload, clear) = (format!("/reload{here}"), format!("/clear{here}"));
             let age = age.map(cache::age_text);
             let host = orig.host_str().unwrap_or("");
             let listed = app.list.with(|l| !l.matching(host).is_empty());
-            let slot = pages::bar_slot(&reload, &clear, app.fetcher.cookie_count(host), age.as_deref(), orig, listed);
-            let html = html.replace(pages::BAR_SLOT, &slot);
-            Reply::html(200, html).note(format!("{info}{cached}")).stat(st)
+            // A page view that fell back to the reader has no page
+            // view to switch to.
+            let switch = if *page {
+                Some(("reader view", rewrite::mode_url("reader", &url)))
+            } else if mode == Mode::Page {
+                None
+            } else {
+                Some(("page view", rewrite::mode_url("page", &url)))
+            };
+            let slot = pages::bar_slot(
+                &reload,
+                &clear,
+                app.fetcher.cookie_count(host),
+                age.as_deref(),
+                orig,
+                listed,
+                switch.as_ref().map(|(l, h)| (*l, h.as_str())),
+            );
+            // Only the first: a page's own text could hold the marker.
+            let html = html.replacen(pages::BAR_SLOT, &slot, 1);
+            let mut r = Reply::html(200, html).note(format!("{info}{cached}")).stat(st);
+            if *page {
+                r.headers.push(("Content-Security-Policy", pages::PAGE_CSP.into()));
+            }
+            r
         }
         Page::Redirect { to, note } => Reply::redirect(to).note(format!("{note}{cached}")).stat(st),
     }
@@ -520,7 +611,7 @@ fn read(app: &App, rest: &str, mode: Mode) -> Reply {
 
 /// Fetch and render: the page, its size, and how long to keep it.
 /// Errors are returned as the reply to send and are not cached.
-fn fetch_page(app: &App, url: &Url, mode: Mode, st: &mut Stat) -> Result<(Page, usize, Duration), Reply> {
+fn fetch_page(app: &App, url: &Url, mode: Mode, links: &str, st: &mut Stat) -> Result<(Page, usize, Duration), Reply> {
     let site = app.sites.for_host(url.host_str().unwrap_or(""));
     let f = app.fetcher.get(url, HTML_ACCEPT, fetch::HTML_LIMIT, is_html, &site).map_err(|e| fetch_error(e, url))?;
     st.note_fetch(&f);
@@ -558,13 +649,14 @@ fn fetch_page(app: &App, url: &Url, mode: Mode, st: &mut Stat) -> Result<(Page, 
     };
     let net = render::Net { amp: &amp, tweets: &tweets };
     let t = Instant::now();
-    let r = render::render(&f.body, &f.content_type, &f.url, mode, Some(&net));
+    let r = render::render(&f.body, &f.content_type, &f.url, mode, Some(&net), links);
     let render_time = t.elapsed().saturating_sub(net_time.get());
     st.render_ms = Some(render_time.as_millis() as u64);
     st.origin_bytes += net_bytes.get();
     let info = format!("{} fetched={}KB render={}ms", r.info, f.body.len() / 1024, render_time.as_millis());
     let size = r.html.len() + info.len() + f.url.as_str().len();
-    Ok((Page::Html { html: r.html, info, orig: f.url }, size, ttl))
+    let page = r.kind == "page";
+    Ok((Page::Html { html: r.html, info, orig: f.url, page }, size, ttl))
 }
 
 /// X posts at most this many at a time.
@@ -606,27 +698,53 @@ fn lookup_tweets(app: &App, want: &[(String, bool)]) -> (Vec<Option<Tweet>>, u64
 
 fn is_image(ct: &str) -> bool {
     let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    // SVG can carry script; leave it out.  An empty or generic type is
-    // let through and sniffed.
-    ct != "image/svg+xml" && (ct.starts_with("image/") || ct.is_empty() || ct == "application/octet-stream")
+    // An empty or generic type is let through and sniffed.
+    ct.starts_with("image/") || ct.is_empty() || ct == "application/octet-stream"
 }
 
-/// Image proxy, so `img-src 'self'` works.  The format is sniffed from
-/// the bytes; trackers, tiny images and (by default) animations are
-/// replaced with a blank pixel.  Results, drops included, are cached.
-fn image(app: &App, rest: &str) -> Reply {
+/// SVG is an image that could hold script and links: sent so that
+/// nothing in it runs, even opened on its own.
+const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
+/// What a subresource proxy serves.
+#[derive(Clone, Copy)]
+enum Sub {
+    Image,
+    /// A page view image: small ones are kept.
+    PageImage,
+    Sheet,
+    Font,
+}
+
+/// The subresource proxies: `/img/` (so `img-src 'self'` works) and,
+/// for the page view, `/page-img/`, `/css/` and `/font/`.  Images are sniffed from
+/// the bytes, and trackers, tiny images and (by default) animations
+/// are replaced with a blank pixel; stylesheets have their URLs
+/// rewritten (`css`); fonts are sniffed.  Results, drops included,
+/// are cached together.
+fn proxied(app: &App, rest: &str, sub: Sub) -> Reply {
     let url = match target::from_path(rest) {
         Ok(u) => u,
         Err(e) => return Reply::error(400, &e, None),
     };
-    let key = url.to_string();
+    let key = match sub {
+        Sub::Image => url.to_string(),
+        Sub::PageImage => format!("page {url}"),
+        Sub::Sheet => format!("css {url}"),
+        Sub::Font => format!("font {url}"),
+    };
     let mut st = Stat { site: url.host_str().map(sitelist::registrable), ..Stat::default() };
     let (img, cached) = match app.images.get(&key) {
         Some(hit) => {
             st.cache_hit = true;
             (hit.val, format!(" cache=hit age={}s", hit.age.as_secs()))
         }
-        None => match fetch_image(app, &url, &mut st) {
+        None => match match sub {
+            Sub::Image => fetch_image(app, &url, false, &mut st),
+            Sub::PageImage => fetch_image(app, &url, true, &mut st),
+            Sub::Sheet => fetch_sheet(app, &url, &mut st),
+            Sub::Font => fetch_font(app, &url, &mut st),
+        } {
             Ok((img, ttl)) => {
                 let size = img.body.len() + img.note.len();
                 (app.images.put(&key, img, size, ttl), String::new())
@@ -640,6 +758,9 @@ fn image(app: &App, rest: &str) -> Reply {
     }
     if let Some(why) = img.drop {
         headers.push(("X-Angel-Drop", why.to_string()));
+    }
+    if img.mime == "image/svg+xml" {
+        headers.push(("Content-Security-Policy", SVG_CSP.to_string()));
     }
     Reply {
         status: img.status,
@@ -655,13 +776,23 @@ fn blank(why: &'static str, note: String) -> Img {
     Img { status: 200, mime: "image/gif", body: image::BLANK_GIF.to_vec(), drop: Some(why), note }
 }
 
-fn fetch_image(app: &App, url: &Url, st: &mut Stat) -> Result<(Img, Duration), Reply> {
+/// The settings for fetching an image, stylesheet or font.  These
+/// go without cookies (none sent, none kept): a cookie on an image
+/// host would let it tie together every page that shows its images.
+/// `subresource_cookies = true` in the site settings, for the
+/// subresource's host, sends them as for a page.
+fn sub_site(app: &App, url: &Url) -> sites::Site {
+    let site = app.sites.for_host(url.host_str().unwrap_or(""));
+    if site.subresource_cookies { site } else { sites::Site { fresh: true, cookies: Vec::new(), ..site } }
+}
+
+fn fetch_image(app: &App, url: &Url, small: bool, st: &mut Stat) -> Result<(Img, Duration), Reply> {
     let ttl = app.images.ttl(None);
-    if url.host_str().is_some_and(clean::is_tracker_host) {
+    if tracker::is_tracker(url) {
         return Ok((blank("tracker", "img drop=tracker".into()), ttl));
     }
     let accept = "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8";
-    let site = app.sites.for_host(url.host_str().unwrap_or(""));
+    let site = sub_site(app, url);
     let f = app.fetcher.get(url, accept, fetch::IMAGE_LIMIT, is_image, &site).map_err(|e| fetch_error(e, url))?;
     st.note_fetch(&f);
     if f.status >= 400 || f.skipped {
@@ -670,7 +801,7 @@ fn fetch_image(app: &App, url: &Url, st: &mut Stat) -> Result<(Img, Duration), R
     }
     let ttl = app.images.ttl(f.max_age);
     let len = f.body.len();
-    let img = match image::filter(f.body, app.opts.animated) {
+    let img = match image::filter(f.body, app.opts.animated, small) {
         Verdict::Keep { body, mime } => {
             let note = format!("img {mime} {}KB", body.len() / 1024);
             Img { status: 200, mime, body, drop: None, note }
@@ -678,6 +809,70 @@ fn fetch_image(app: &App, url: &Url, st: &mut Stat) -> Result<(Img, Duration), R
         Verdict::Drop(why) => blank(why, format!("img drop={why} {}KB", len / 1024)),
     };
     Ok((img, ttl))
+}
+
+fn missing(mime: &'static str, note: String) -> Img {
+    Img { status: 404, mime, body: Vec::new(), drop: None, note }
+}
+
+fn fetch_sheet(app: &App, url: &Url, st: &mut Stat) -> Result<(Img, Duration), Reply> {
+    const CSS_MIME: &str = "text/css; charset=utf-8";
+    let ttl = app.images.ttl(None);
+    if tracker::is_tracker(url) {
+        let img = Img { status: 200, mime: CSS_MIME, body: Vec::new(), drop: Some("tracker"), note: "css drop=tracker".into() };
+        return Ok((img, ttl));
+    }
+    let site = sub_site(app, url);
+    let is_css = |ct: &str| {
+        let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        matches!(ct.as_str(), "" | "text/css" | "text/plain" | "application/octet-stream")
+    };
+    let f = app.fetcher.get(url, "text/css,*/*;q=0.1", fetch::HTML_LIMIT, is_css, &site).map_err(|e| fetch_error(e, url))?;
+    st.note_fetch(&f);
+    if f.status >= 400 || f.skipped {
+        return Ok((missing(CSS_MIME, format!("css upstream={} type={}", f.status, f.content_type)), ttl));
+    }
+    let ttl = app.images.ttl(f.max_age);
+    let text = css::rewrite(&charset::decode(&f.body, &f.content_type), &f.url);
+    let note = format!("css {}KB", text.len() / 1024);
+    Ok((Img { status: 200, mime: CSS_MIME, body: text.into_bytes(), drop: None, note }, ttl))
+}
+
+/// A font's type from its first bytes.
+fn font_mime(b: &[u8]) -> Option<&'static str> {
+    match b.get(..4)? {
+        b"wOF2" => Some("font/woff2"),
+        b"wOFF" => Some("font/woff"),
+        b"\0\x01\0\0" | b"true" => Some("font/ttf"),
+        b"OTTO" => Some("font/otf"),
+        b"ttcf" => Some("font/collection"),
+        _ => None,
+    }
+}
+
+fn fetch_font(app: &App, url: &Url, st: &mut Stat) -> Result<(Img, Duration), Reply> {
+    let ttl = app.images.ttl(None);
+    if tracker::is_tracker(url) {
+        return Ok((missing("text/plain", "font drop=tracker".into()), ttl));
+    }
+    let site = sub_site(app, url);
+    let not_page = |ct: &str| !ct.trim().to_ascii_lowercase().starts_with("text/html");
+    let f = app
+        .fetcher
+        .get(url, "font/woff2,font/woff,*/*;q=0.1", fetch::IMAGE_LIMIT, not_page, &site)
+        .map_err(|e| fetch_error(e, url))?;
+    st.note_fetch(&f);
+    if f.status >= 400 || f.skipped {
+        return Ok((missing("text/plain", format!("font upstream={} type={}", f.status, f.content_type)), ttl));
+    }
+    let ttl = app.images.ttl(f.max_age);
+    Ok(match font_mime(&f.body) {
+        Some(mime) => {
+            let note = format!("font {mime} {}KB", f.body.len() / 1024);
+            (Img { status: 200, mime, body: f.body, drop: None, note }, ttl)
+        }
+        None => (missing("text/plain", format!("font drop=not-a-font type={}", f.content_type)), ttl),
+    })
 }
 
 /// A POST is accepted only from Angel's own pages: the `Origin` (or,
@@ -719,9 +914,9 @@ fn subject(rest: &str) -> Result<Subject, String> {
     target::from_path(rest).map(Subject::Page)
 }
 
-/// Where "back to the page" goes: only Angel's own reader pages.
+/// Where "back to the page" goes: only Angel's own pages.
 fn safe_back(b: &str) -> Option<&str> {
-    ["/read/", "/article/", "/headlines/"].iter().any(|p| b.starts_with(p)).then_some(b)
+    VIEWS.iter().any(|w| b.strip_prefix('/').and_then(|r| r.strip_prefix(w)).is_some_and(|r| r.starts_with('/'))).then_some(b)
 }
 
 fn list_reply(html: String) -> Reply {
