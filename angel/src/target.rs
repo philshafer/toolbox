@@ -8,9 +8,13 @@
 //! - `/read/example.com/a`              (no scheme: https assumed)
 //! - `/read/https%3A%2F%2Fexample.com`  (fully percent-encoded)
 //! - `/read?url=...`                    (the front-page form)
+//!
+//! Tracking parameters (`utm_*`, `fbclid`) are removed.
 
 use percent_encoding::percent_decode_str;
 use url::Url;
+
+use crate::tracker;
 
 /// Parse the part of the request-target after `/read/`.
 pub fn from_path(rest: &str) -> Result<Url, String> {
@@ -61,6 +65,7 @@ pub fn parse(s: &str) -> Result<Url, String> {
         _ => return Err("URL has no host".into()),
     }
     u.set_fragment(None);
+    tracker::strip_params(&mut u);
     Ok(u)
 }
 
@@ -100,6 +105,11 @@ mod tests {
     #[test]
     fn encoded() {
         assert_eq!(p("https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc"), "https://example.com/a?b=c");
+    }
+
+    #[test]
+    fn drops_tracking() {
+        assert_eq!(p("https://example.com/a?id=3&utm_source=fb&fbclid=x"), "https://example.com/a?id=3");
     }
 
     #[test]
