@@ -81,7 +81,7 @@ impl Row {
     }
 
     fn is_page(&self) -> bool {
-        matches!(self.kind, "read" | "article" | "headlines") && self.status == 200
+        matches!(self.kind, "read" | "reader" | "page" | "article" | "headlines") && self.status == 200
     }
 }
 
@@ -167,7 +167,7 @@ fn hit_rate(rows: &[&Arc<Row>]) -> String {
 /// Summary figures over `rows`.
 fn summary(rows: &[Arc<Row>]) -> String {
     let pages: Vec<&Arc<Row>> = rows.iter().filter(|r| r.is_page()).collect();
-    let imgs: Vec<&Arc<Row>> = rows.iter().filter(|r| r.kind == "img").collect();
+    let imgs: Vec<&Arc<Row>> = rows.iter().filter(|r| matches!(r.kind, "img" | "page-img")).collect();
     let sorted = |it: &mut dyn Iterator<Item = u64>| {
         let mut v: Vec<u64> = it.collect();
         v.sort_unstable();
@@ -281,7 +281,7 @@ pub fn body(rows: &[Arc<Row>], all: bool, admin: bool) -> String {
     for r in rows {
         let st = &r.stat;
         let url = shown(&r.target);
-        let link = r.method == "GET" && matches!(r.kind, "read" | "article" | "headlines");
+        let link = r.method == "GET" && matches!(r.kind, "read" | "reader" | "page" | "article" | "headlines");
         let url_cell = if link {
             format!("<a href=\"{}\" title=\"{}\">{}</a>", esc(&r.target), esc(url), esc(&short(url, 70)))
         } else {
