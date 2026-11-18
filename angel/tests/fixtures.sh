@@ -5,6 +5,10 @@
 # This script never writes to tests/saved/; accepting output is a
 # manual step.
 #
+# Each page is rendered twice: the reader view into the work
+# directory, the page view (--mode page) into its page/ subdirectory,
+# compared with tests/saved/page/ when that exists.
+#
 # usage: tests/fixtures.sh [work-dir]     (default: target/fixtures)
 #
 
@@ -15,7 +19,18 @@ angel=$here/target/release/angel
 saved=$here/tests/saved
 
 (cd "$here" && cargo build --release -q) || exit 1
-mkdir -p "$work"
+mkdir -p "$work/page"
+
+# compare SAVED-FILE OUT NAME: report a new or differing output
+compare() {
+    [ -d "$(dirname "$1")" ] || return 0
+    if [ ! -f "$1" ]; then
+        echo "NEW  $3"
+    elif ! cmp -s "$1" "$2"; then
+        echo "DIFF $3"
+        fail=$((fail + 1))
+    fi
+}
 
 fail=0
 total=0
@@ -31,14 +46,15 @@ for html in "$here"/tests/fixtures/*/*.html; do
         fail=$((fail + 1))
         continue
     fi
-    if [ -d "$saved" ]; then
-        if [ ! -f "$saved/$site-$stem.html" ]; then
-            echo "NEW  $site/$stem"
-        elif ! cmp -s "$saved/$site-$stem.html" "$out"; then
-            echo "DIFF $site/$stem"
-            fail=$((fail + 1))
-        fi
+    compare "$saved/$site-$stem.html" "$out" "$site/$stem"
+
+    pout="$work/page/$site-$stem.html"
+    if ! "$angel" --render "$html" --mode page --explain > "$pout" 2> "$work/page/$site-$stem.explain"; then
+        echo "FAIL render page $site/$stem"
+        fail=$((fail + 1))
+        continue
     fi
+    compare "$saved/page/$site-$stem.html" "$pout" "page $site/$stem"
 done
 
 echo "$total rendered into $work, $fail failed"
