@@ -15,7 +15,7 @@ use dom_query::{Document, NodeRef};
 use url::Url;
 
 use crate::pages::esc;
-use crate::tweet;
+use crate::{tracker, tweet};
 
 pub fn preclean(doc: &Document, base: &Url) {
     doc.select("script:not([type=\"application/ld+json\"]), style, link, template, \
@@ -82,11 +82,11 @@ fn is_junk_name(s: &str) -> bool {
     (0..b.len()).any(|i| by_first[b[i] as usize].iter().any(|j| b[i..].starts_with(j)))
 }
 
-fn chars(n: &NodeRef) -> usize {
+pub(crate) fn chars(n: &NodeRef) -> usize {
     n.text().chars().filter(|c| !c.is_whitespace()).count()
 }
 
-fn remove_junk(doc: &Document) {
+pub(crate) fn remove_junk(doc: &Document) {
     let total = doc.body().map(|b| chars(&b)).unwrap_or(0).max(1);
     let sel = doc.select("div[id], div[class], section[id], section[class], aside[id], aside[class], \
                           ins, p[class], ul[class], span[class]");
@@ -133,7 +133,7 @@ fn noscript_images(doc: &Document) {
     }
 }
 
-fn real_src_of(n: &NodeRef) -> Option<String> {
+pub(crate) fn real_src_of(n: &NodeRef) -> Option<String> {
     let img = if n.has_name("img") {
         *n
     } else {
@@ -147,7 +147,7 @@ fn real_src_of(n: &NodeRef) -> Option<String> {
 }
 
 /// Placeholder `src` values used while a lazy loader is pending.
-fn is_placeholder(src: &str) -> bool {
+pub(crate) fn is_placeholder(src: &str) -> bool {
     let s = src.trim().to_ascii_lowercase();
     s.is_empty()
         || s.starts_with("data:")
@@ -160,11 +160,11 @@ fn is_placeholder(src: &str) -> bool {
         || s.contains("1x1")
 }
 
-const LAZY_SRC: &[&str] = &[
+pub(crate) const LAZY_SRC: &[&str] = &[
     "data-src", "data-lazy-src", "data-original", "data-hi-res-src", "data-url",
     "data-lazy", "data-img-src", "data-image",
 ];
-const LAZY_SRCSET: &[&str] = &["data-srcset", "data-lazy-srcset", "srcset"];
+pub(crate) const LAZY_SRCSET: &[&str] = &["data-srcset", "data-lazy-srcset", "srcset"];
 
 /// Pick one URL from a srcset: the widest candidate up to 1200w (or
 /// up to 2x), else the narrowest above that.
@@ -203,7 +203,7 @@ pub fn pick_srcset(srcset: &str) -> Option<String> {
 /// Split on the commas between candidates, not the commas inside
 /// URLs (some CDNs put commas in the path).  A candidate boundary is
 /// a comma followed by whitespace, or one following a descriptor.
-fn split_srcset(s: &str) -> Vec<String> {
+pub fn split_srcset(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let b = s.as_bytes();
@@ -269,7 +269,7 @@ fn lazy_images(doc: &Document, base: &Url) {
 /// Replace `n` with its children.  (dom_query's `unwrap_node` is
 /// jQuery's `unwrap`: it removes the node's parent, so call it on the
 /// first child.)
-fn unwrap(n: &NodeRef) {
+pub(crate) fn unwrap(n: &NodeRef) {
     match n.first_child() {
         Some(c) => c.unwrap_node(),
         None => n.remove_from_parent(),
@@ -280,24 +280,7 @@ fn abs(base: &Url, u: &str) -> String {
     base.join(u.trim()).map(|u| u.to_string()).unwrap_or_else(|_| u.to_string())
 }
 
-/// Ad, analytics, and tracking-pixel hosts.  Matched against the
-/// host and its parent domains.
-const TRACKER_HOSTS: &[&str] = &[
-    "doubleclick.net", "googlesyndication.com", "google-analytics.com", "googletagmanager.com",
-    "googleadservices.com", "adservice.google.com", "scorecardresearch.com", "quantserve.com",
-    "chartbeat.com", "chartbeat.net", "amazon-adsystem.com", "adsrvr.org", "taboola.com",
-    "outbrain.com", "criteo.com", "criteo.net", "pubmatic.com", "rubiconproject.com",
-    "casalemedia.com", "moatads.com", "bat.bing.com", "facebook.net", "pixel.wp.com",
-    "pixel.quantserve.com", "adnxs.com", "openx.net", "teads.tv", "zemanta.com",
-    "parsely.com", "newrelic.com", "nr-data.net", "krxd.net", "bluekai.com",
-];
-
-pub fn is_tracker_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    TRACKER_HOSTS.iter().any(|t| h == *t || h.ends_with(&format!(".{t}")))
-}
-
-fn attr_px(n: &NodeRef, name: &str) -> Option<u32> {
+pub(crate) fn attr_px(n: &NodeRef, name: &str) -> Option<u32> {
     let v = n.attr(name)?;
     let digits: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -309,7 +292,10 @@ fn drop_bad_images(doc: &Document, base: &Url) {
         let bad_host = base
             .join(&src)
             .ok()
-            .and_then(|u| u.host_str().map(is_tracker_host))
+            .map(|mut u| {
+                tracker::strip_params(&mut u);
+                tracker::is_tracker(&u) || tracker::reports_page(base, &u)
+            })
             .unwrap_or(true);
         let (w, h) = (attr_px(img, "width"), attr_px(img, "height"));
         let tiny = match (w, h) {
@@ -323,7 +309,8 @@ fn drop_bad_images(doc: &Document, base: &Url) {
     }
 }
 
-/// SVG images are logos and icons, and the image proxy refuses them.
+/// SVG images are logos and icons: noise in the reader (the page view
+/// keeps them, through the image proxy).
 fn is_svg(src: &str) -> bool {
     let s = src.trim().to_ascii_lowercase();
     let path = s.split(['?', '#']).next().unwrap_or("");
@@ -364,6 +351,22 @@ pub fn is_direct_host(host: &str) -> bool {
     DIRECT_HOSTS.iter().any(|t| h == *t || h.ends_with(&format!(".{t}")))
 }
 
+/// Player pages on sites that are otherwise for reading: (host, path
+/// prefix).  BBC's video pages are its player and little else.
+pub const DIRECT_PAGES: &[(&str, &str)] = &[("bbc.com", "/reel/video/"), ("bbc.co.uk", "/reel/video/")];
+
+/// Should a link to `u` go direct: a player host or a player page.
+pub fn is_direct(u: &Url) -> bool {
+    let Some(host) = u.host_str() else { return false };
+    if is_direct_host(host) {
+        return true;
+    }
+    let h = host.to_ascii_lowercase();
+    DIRECT_PAGES
+        .iter()
+        .any(|(t, p)| (h == *t || h.ends_with(&format!(".{t}"))) && u.path().starts_with(p))
+}
+
 /// The page a viewer should open for an embedded player URL.
 fn watch_url(u: &Url) -> Url {
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
@@ -391,7 +394,7 @@ fn media_link(href: &Url, label: &str, poster: Option<String>) -> String {
     format!("<p><a href=\"{}\" {MEDIA_ATTR}=\"\">{img}{}</a></p>", esc(href.as_str()), esc(label))
 }
 
-fn media_links(doc: &Document, base: &Url) {
+pub(crate) fn media_links(doc: &Document, base: &Url) {
     for n in doc.select("iframe").nodes() {
         let src = n.attr("src").or_else(|| n.attr("data-src")).map(|s| s.to_string());
         let Some(u) = src.and_then(|s| base.join(s.trim()).ok()) else {
@@ -399,7 +402,7 @@ fn media_links(doc: &Document, base: &Url) {
             continue;
         };
         let host = u.host_str().unwrap_or("").to_string();
-        if (u.scheme() != "http" && u.scheme() != "https") || is_tracker_host(&host) {
+        if (u.scheme() != "http" && u.scheme() != "https") || tracker::is_tracker(&u) {
             n.remove_from_parent();
             continue;
         }
@@ -486,11 +489,6 @@ fn media_links(doc: &Document, base: &Url) {
 /// player's link: control labels ("close", "Video"), not a caption.
 const PLAYER_BOX_EXTRA: usize = 20;
 
-/// The outermost `<div>`/`<span>`/`<section>` around player `n` that
-/// holds little else (no other image, at most `PLAYER_BOX_EXTRA`
-/// characters of other text), or `n` itself.  Its link replaces that
-/// box: a box of controls and a link is all links to readability,
-/// which drops it.
 /// Ancestors of a player box checked for a caption that shows its
 /// title.
 const CAPTION_DEPTH: usize = 2;
@@ -504,6 +502,11 @@ fn shown_nearby(bx: &NodeRef, title: &str) -> bool {
     bx.ancestors_it(Some(CAPTION_DEPTH)).any(|a| norm(&a.text()).matches(t.as_str()).count() > own)
 }
 
+/// The outermost `<div>`/`<span>`/`<section>` around player `n` that
+/// holds little else (no other image, at most `PLAYER_BOX_EXTRA`
+/// characters of other text), or `n` itself.  Its link replaces that
+/// box: a box of controls and a link is all links to readability,
+/// which drops it.
 fn player_box<'a>(n: &NodeRef<'a>) -> NodeRef<'a> {
     let imgs = |x: &NodeRef| x.descendants_it().filter(|d| d.has_name("img")).count();
     let (own_chars, own_imgs) = (chars(n), imgs(n));
