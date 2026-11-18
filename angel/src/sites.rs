@@ -8,6 +8,9 @@
 //! cookies = false                  # fresh visitor every time
 //! user_agent = "..."               # override the User-Agent
 //! cookie = { consent = "yes" }     # fixed cookies sent on every fetch
+//! view = "reader"                  # what /read/ shows: "page" or "reader"
+//! subresource_cookies = true       # send cookies with this host's images,
+//!                                  # stylesheets and fonts
 //! ```
 //!
 //! Like the list, the file is re-read when its mtime changes.
@@ -18,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::render::Mode;
 use crate::sitelist;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,6 +31,12 @@ pub struct Site {
     pub user_agent: Option<String>,
     /// Fixed cookies, set before every fetch.
     pub cookies: Vec<(String, String)>,
+    /// `view`: what `/read/` shows here, `Page` or `Auto` (reader);
+    /// None for `--view`.
+    pub view: Option<Mode>,
+    /// `subresource_cookies = true`: images, stylesheets and fonts
+    /// from this host are fetched with cookies, as pages are.
+    pub subresource_cookies: bool,
 }
 
 /// The parsed file: (key, settings), plus problems to report.
@@ -56,9 +66,12 @@ pub fn parse(text: &str) -> (Vec<(String, Site)>, Vec<String>) {
         for (field, fv) in t {
             match (field.as_str(), fv) {
                 ("cookies", toml::Value::Boolean(b)) => site.fresh = !b,
+                ("subresource_cookies", toml::Value::Boolean(b)) => site.subresource_cookies = *b,
                 ("user_agent", toml::Value::String(s)) if !s.trim().is_empty() && !s.contains(['\r', '\n']) => {
                     site.user_agent = Some(s.trim().to_string())
                 }
+                ("view", toml::Value::String(v)) if v == "page" => site.view = Some(Mode::Page),
+                ("view", toml::Value::String(v)) if v == "reader" => site.view = Some(Mode::Auto),
                 ("cookie", toml::Value::Table(c)) => {
                     for (name, val) in c {
                         match val.as_str() {
@@ -150,8 +163,10 @@ mod tests {
     const FILE: &str = r#"
         ["washingtonpost.com"]
         cookies = false
+        view = "reader"
 
         ["wikipedia.org"]
+        subresource_cookies = true
         user_agent = "angel/0.1 (household reader)"
 
         ["en.wikipedia.org"]
@@ -159,6 +174,7 @@ mod tests {
 
         ["example.com"]
         colour = "blue"
+        view = "columns"
 
         ["no thanks"]
         cookies = true
@@ -168,14 +184,18 @@ mod tests {
     fn parsing() {
         let (e, bad) = parse(FILE);
         assert_eq!(e.len(), 4);
-        assert_eq!(bad.len(), 3, "{bad:?}");
-        assert!(lookup(&e, "www.washingtonpost.com").unwrap().fresh);
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        let wp = lookup(&e, "www.washingtonpost.com").unwrap();
+        assert!(wp.fresh);
+        assert_eq!(wp.view, Some(Mode::Auto));
         let wiki = lookup(&e, "de.wikipedia.org").unwrap();
         assert_eq!(wiki.user_agent.as_deref(), Some("angel/0.1 (household reader)"));
+        assert!(wiki.subresource_cookies && !wp.subresource_cookies);
         // The more specific key wins, and settings are not merged.
         let en = lookup(&e, "en.wikipedia.org").unwrap();
         assert_eq!(en.cookies, [("consent".to_string(), "yes".to_string())]);
         assert_eq!(en.user_agent, None);
+        assert_eq!(en.view, None);
         assert!(lookup(&e, "cnn.com").is_none());
     }
 
