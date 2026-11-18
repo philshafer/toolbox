@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use dom_query::{Document, NodeRef};
 use url::Url;
 
-use crate::{clean, sitelist};
+use crate::{clean, sitelist, tracker};
 
 pub struct Headline {
     pub url: Url,
@@ -148,7 +148,7 @@ fn story_url(page: &Url, href: &str) -> Option<Url> {
     }
     u.set_fragment(None);
     let host = u.host_str()?.to_string();
-    if clean::is_tracker_host(&host) {
+    if tracker::is_tracker(&u) {
         return None;
     }
     let path = u.path().to_ascii_lowercase();
