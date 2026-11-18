@@ -1,20 +1,29 @@
 //! angel: a household readability web proxy.
 //!
-//! `/read/<url>` fetches a page, pre-cleans it, runs readability (or
-//! builds a headlines list for index pages), sanitizes the result, and
-//! serves it with every link rewritten back through `/read/` and every
-//! image through `/img/`.  `/article/<url>` and `/headlines/<url>`
-//! force one rendering.
+//! `/read/<url>` fetches a page and shows it in one of two views,
+//! every link rewritten back through Angel and every image through
+//! `/img/`:
+//!
+//! - page view (`/page/<url>`, `quiet`): the page's own layout and
+//!   styles, with script, ads, pop-ups, auto-play and animation taken
+//!   out
+//! - reader view (`/reader/<url>`): pre-clean, readability (or a
+//!   headlines list for index pages), sanitize; `/article/<url>` and
+//!   `/headlines/<url>` force one rendering
+//!
+//! `/read/` uses the site's `view` setting, else `--view`.
 
 mod cache;
 mod charset;
 mod clean;
+mod css;
 mod embedded;
 mod extract;
 mod fetch;
 mod image;
 mod index;
 mod pages;
+mod quiet;
 mod render;
 mod rewrite;
 mod sanitize;
@@ -24,6 +33,7 @@ mod sites;
 mod stats;
 mod synd;
 mod target;
+mod tracker;
 mod tweet;
 
 use std::net::SocketAddr;
@@ -52,6 +62,8 @@ pub struct Opts {
     pub url: Option<String>,
     /// --mode: rendering for --render.
     pub mode: render::Mode,
+    /// --view: what `/read/` shows, `Page` or `Auto` (reader).
+    pub view: render::Mode,
     /// --explain: print the rendering decision for --render.
     pub explain: bool,
     /// --bench N: time N renders of the --render file.
@@ -67,6 +79,8 @@ pub struct Opts {
     pub list: PathBuf,
     /// --sites: the per-site settings file.
     pub sites: PathBuf,
+    /// --trackers: tracker hosts and endpoints added to the built-in list.
+    pub trackers: PathBuf,
     /// --cookie-jar: where to keep the shared cookie jar.
     pub cookie_jar: Option<PathBuf>,
     /// --stats-size: requests kept for /stats.
@@ -86,6 +100,7 @@ impl Default for Opts {
             render: None,
             url: None,
             mode: render::Mode::Auto,
+            view: render::Mode::Page,
             explain: false,
             bench: 0,
             animated: image::Animated::Drop,
@@ -94,6 +109,7 @@ impl Default for Opts {
             cache_min: 60,
             list: PathBuf::from("data/angel.list"),
             sites: PathBuf::from("data/angel-sites.toml"),
+            trackers: PathBuf::from("data/angel-trackers.txt"),
             cookie_jar: None,
             stats_size: 1000,
             log: None,
@@ -106,8 +122,12 @@ usage: angel [options]
   --listen ADDR:PORT    address to listen on (default 127.0.0.1:8080)
   --local-only          refuse clients that are not on loopback
   --threads N           worker threads (default 8)
+  --view VIEW           what /read/ shows: page (default: the site's
+                        layout, quieted) or reader (text only)
   --list PATH           site list file (default data/angel.list)
   --sites PATH          per-site settings (default data/angel-sites.toml)
+  --trackers PATH       more tracker hosts and endpoints to block
+                        (default data/angel-trackers.txt)
   --cookie-jar PATH     keep the shared cookie jar in PATH (default: memory)
   --stats-size N        requests kept for /stats (default 1000)
   --log PATH            append a JSON line per request to PATH
@@ -120,7 +140,8 @@ usage: angel [options]
                         (default 60); the bar's reload link refetches
   --render FILE         render a saved HTML file to stdout and exit
   --url URL             original URL of the --render file
-  --mode MODE           --render as auto (default), article or headlines
+  --mode MODE           --render as auto (default), article, headlines
+                        or page
   --explain             --render prints its decision to stderr
   --bench N             --render N times and print timings instead
   --help                show this message
@@ -147,6 +168,7 @@ fn parse_opts() -> Result<Opts, lexopt::Error> {
             Long("cache-min") => o.cache_min = p.value()?.parse()?,
             Long("list") => o.list = PathBuf::from(p.value()?),
             Long("sites") => o.sites = PathBuf::from(p.value()?),
+            Long("trackers") => o.trackers = PathBuf::from(p.value()?),
             Long("cookie-jar") => o.cookie_jar = Some(PathBuf::from(p.value()?)),
             Long("stats-size") => o.stats_size = p.value()?.parse()?,
             Long("log") => o.log = Some(PathBuf::from(p.value()?)),
@@ -155,7 +177,15 @@ fn parse_opts() -> Result<Opts, lexopt::Error> {
                     "auto" => render::Mode::Auto,
                     "article" => render::Mode::Article,
                     "headlines" => render::Mode::Headlines,
+                    "page" => render::Mode::Page,
                     m => return Err(format!("--mode: unknown mode '{m}'").into()),
+                }
+            }
+            Long("view") => {
+                o.view = match p.value()?.string()?.as_str() {
+                    "page" => render::Mode::Page,
+                    "reader" => render::Mode::Auto,
+                    v => return Err(format!("--view: unknown view '{v}' (page or reader)").into()),
                 }
             }
             Long("animated") => {
@@ -185,6 +215,7 @@ fn main() -> ExitCode {
     };
 
     if let Some(file) = &opts.render {
+        tracker::Trackers::open(opts.trackers.clone());
         return render::render_file(file, opts.url.as_deref(), opts.mode, opts.explain, opts.bench);
     }
 
