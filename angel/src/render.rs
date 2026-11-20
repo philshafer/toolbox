@@ -70,6 +70,7 @@ struct Parsed {
 
 fn parse(html: &str, url: &Url) -> Parsed {
     let doc = Document::from(html);
+    clean::suspense(&doc);
     let title = doc.select("head title").first().text().to_string();
     let title = Some(extract::one_line(&title)).filter(|t| !t.is_empty());
     let site = doc
@@ -365,7 +366,7 @@ pub fn render_file(file: &str, url: Option<&str>, mode: Mode, explain: bool, ben
     if explain {
         eprintln!("{file}: {}", r.info);
     }
-    print!("{}", r.html.replace(pages::BAR_SLOT, ""));
+    print!("{}", pages::unroot(&r.html.replace(pages::BAR_SLOT, ""), ""));
     ExitCode::SUCCESS
 }
 

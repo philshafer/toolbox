@@ -1,23 +1,29 @@
-//! HTTP front end: a fixed pool of worker threads, each pulling
-//! requests off one shared tiny_http server, plus routing.
+//! HTTP front end: a thread per connection (Angel's own small HTTP
+//! layer, `http`), a gate that lets `--threads` requests do work at a
+//! time, and routing.  In proxy mode the connection may turn into an
+//! intercepted TLS connection or a tunnel (`proxy`).
 
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::net::{IpAddr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::percent_decode_str;
-use tiny_http::{Header, Method, Request, Response, Server};
 use url::Url;
 
+use crate::ca::Ca;
 use crate::cache::{self, Cache};
 use crate::fetch::{self, FetchError, Fetcher};
+use crate::http::{self, Head, Method, Prefixed};
 use crate::image::{self, Verdict};
+use crate::proxy::{self, Target};
 use crate::render::Mode;
+use crate::rewrite::DIRECT;
 use crate::sitelist::{self, SiteList};
 use crate::sites::{self, Sites};
 use crate::stats::{self, Row, Stat, Stats};
@@ -36,6 +42,14 @@ struct App {
     sites: Sites,
     trackers: Trackers,
     stats: Stats,
+    gate: Gate,
+    /// Open connections and tunnels, against `MAX_CONNS` and
+    /// `MAX_TUNNELS`.
+    conns: AtomicUsize,
+    tunnels: AtomicUsize,
+    /// Proxy mode: the CA, and the TLS settings for relaying to sites.
+    ca: Option<Ca>,
+    tls: Arc<rustls::ClientConfig>,
 }
 
 /// The parts of a request the handlers look at.
@@ -48,13 +62,59 @@ struct Req {
     referer: Option<String>,
     fetch_site: Option<String>,
     fetch_dest: Option<String>,
+    /// Angel's address on this connection.
+    local: SocketAddr,
+    /// Asked for under a listed site's address, through the proxy.
+    proxied: bool,
     /// POST body (form data), capped at `BODY_LIMIT`.
     body: Vec<u8>,
 }
 
 const BODY_LIMIT: u64 = 16 * 1024;
 
+/// Connections open at once; past this a new one gets a 503.
+const MAX_CONNS: usize = 1024;
+/// Blind or intercepted proxy tunnels open at once.
+const MAX_TUNNELS: usize = 512;
+/// How long a kept-alive connection may sit between requests.
+const KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// How long a request waits for a turn before it gets a 503.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// Lets `max` requests at a time do their work (fetch, render), so
+/// that open connections, which are cheap, do not become concurrent
+/// renders, which are not.
+struct Gate {
+    busy: Mutex<usize>,
+    cv: Condvar,
+    max: usize,
+}
+
+impl Gate {
+    /// Run `f` when there is room, or None after `GATE_WAIT`.
+    fn run<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        struct Done<'a>(&'a Gate);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                *self.0.busy.lock().unwrap() -= 1;
+                self.0.cv.notify_one();
+            }
+        }
+        let deadline = Instant::now() + GATE_WAIT;
+        let mut busy = self.busy.lock().unwrap();
+        while *busy >= self.max {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            busy = self.cv.wait_timeout(busy, left).unwrap().0;
+        }
+        *busy += 1;
+        drop(busy);
+        let _done = Done(self);
+        Some(f())
+    }
+}
+
 /// A cached page result.
+#[derive(Clone)]
 enum Page {
     /// Rendered HTML (bar slot still unfilled), the render info, the
     /// page's final URL (after redirects), and whether it is the page
@@ -86,6 +146,9 @@ struct Reply {
     note: String,
     /// Boxed: most replies carry only the default.
     stat: Box<Stat>,
+    /// Through the proxy: not something Angel shows (not HTML), so the
+    /// request goes to the site as it is.
+    pass: bool,
 }
 
 impl Reply {
@@ -97,7 +160,14 @@ impl Reply {
             headers: Vec::new(),
             note: String::new(),
             stat: Box::default(),
+            pass: false,
         }
+    }
+
+    fn text(status: u16, content_type: &'static str, body: String) -> Reply {
+        let mut r = Reply::html(status, body);
+        r.content_type = content_type;
+        r
     }
 
     fn error(status: u16, msg: &str, orig: Option<&Url>) -> Reply {
@@ -124,9 +194,15 @@ impl Reply {
 }
 
 pub fn run(opts: Opts) -> Result<(), String> {
-    let server = Server::http(opts.listen).map_err(|e| format!("listen {}: {e}", opts.listen))?;
-    let server = Arc::new(server);
+    let listener = TcpListener::bind(opts.listen).map_err(|e| format!("listen {}: {e}", opts.listen))?;
     let min = Duration::from_secs(opts.cache_min * 60);
+    let ca = if opts.proxy {
+        let ca = Ca::open(&opts.ca_dir).map_err(|e| format!("CA: {e}"))?;
+        eprintln!("angel: proxy mode, CA {}", ca.path.display());
+        Some(ca)
+    } else {
+        None
+    };
     let app = Arc::new(App {
         fetcher: Fetcher::new(&opts.user_agent, opts.allow_private),
         pages: Cache::new(opts.cache_mb * MIB, min, 24 * HOUR),
@@ -136,6 +212,11 @@ pub fn run(opts: Opts) -> Result<(), String> {
         sites: Sites::open(opts.sites.clone()),
         trackers: Trackers::open(opts.trackers.clone()),
         stats: Stats::new(opts.stats_size, opts.log.as_deref())?,
+        gate: Gate { busy: Mutex::new(0), cv: Condvar::new(), max: opts.threads },
+        conns: AtomicUsize::new(0),
+        tunnels: AtomicUsize::new(0),
+        ca,
+        tls: proxy::client_config(),
         opts,
     });
     let n = app.list.with(|l| l.entries().count());
@@ -159,7 +240,7 @@ pub fn run(opts: Opts) -> Result<(), String> {
     }
 
     eprintln!(
-        "angel: listening on http://{}/ ({} threads, cache {}+{} MB for {} min+{}{})",
+        "angel: listening on http://{}/ ({} threads, cache {}+{} MB for {} min+{}{}{})",
         app.opts.listen,
         app.opts.threads,
         app.opts.cache_mb,
@@ -167,20 +248,32 @@ pub fn run(opts: Opts) -> Result<(), String> {
         app.opts.cache_min,
         if app.opts.local_only { ", local only" } else { "" },
         if app.opts.allow_private { ", private fetches allowed" } else { "" },
+        if app.opts.proxy { ", proxy" } else { "" },
     );
 
-    let workers: Vec<_> = (0..app.opts.threads)
-        .map(|i| {
-            let server = Arc::clone(&server);
-            let app = Arc::clone(&app);
-            thread::Builder::new()
-                .name(format!("worker-{i}"))
-                .spawn(move || worker(&server, &app))
-                .expect("spawn worker")
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
+    for s in listener.incoming() {
+        let tcp = match s {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("angel: accept: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if app.conns.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+            app.conns.fetch_sub(1, Ordering::SeqCst);
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(1)));
+            proxy::refuse(&mut &tcp, 503, "Angel is too busy.");
+            continue;
+        }
+        let app = Arc::clone(&app);
+        let spawned = thread::Builder::new().name("conn".into()).spawn(move || {
+            plain(&app, tcp);
+            app.conns.fetch_sub(1, Ordering::SeqCst);
+        });
+        if let Err(e) = spawned {
+            eprintln!("angel: spawn: {e}");
+        }
     }
     Ok(())
 }
@@ -219,18 +312,6 @@ fn save_cookies(fetcher: &Fetcher, path: &std::path::Path) {
     }
 }
 
-fn worker(server: &Server, app: &App) {
-    loop {
-        match server.recv() {
-            Ok(rq) => serve(app, rq),
-            Err(e) => {
-                eprintln!("angel: recv: {e}");
-                return;
-            }
-        }
-    }
-}
-
 fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => a.is_loopback(),
@@ -238,62 +319,296 @@ fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
-fn serve(app: &App, mut rq: Request) {
-    let start = Instant::now();
-    app.trackers.refresh();
-    let client: Option<SocketAddr> = rq.remote_addr().copied();
-    let method = rq.method().clone();
-    let path = rq.url().to_string();
-    let header = |name: &str| {
-        rq.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string())
+/// Where a connection is, for the handlers and the log.
+struct Ctx {
+    client: SocketAddr,
+    local: SocketAddr,
+    /// Inside a taken-over CONNECT: the site.
+    site: Option<proxy::Site>,
+}
+
+/// How a connection's request loop ended.
+enum Exit {
+    Close,
+    /// A CONNECT to carry out (only on a plain connection).
+    Connect(Head, Instant),
+}
+
+/// A connection straight from the listener.
+fn plain(app: &App, tcp: TcpStream) {
+    let (Ok(client), Ok(local)) = (tcp.peer_addr(), tcp.local_addr()) else { return };
+    let _ = tcp.set_read_timeout(Some(KEEP_ALIVE));
+    let _ = tcp.set_write_timeout(Some(KEEP_ALIVE));
+    let _ = tcp.set_nodelay(true);
+    let ctx = Ctx { client, local, site: None };
+    let mut rd = BufReader::new(tcp);
+    if let Exit::Connect(head, start) = requests(app, &mut rd, &ctx) {
+        let pre = rd.buffer().to_vec();
+        let stream = Prefixed::new(pre, rd.into_inner());
+        if app.tunnels.fetch_add(1, Ordering::SeqCst) >= MAX_TUNNELS {
+            let mut stream = stream;
+            proxy::refuse(&mut stream, 503, "Angel has too many tunnels open.");
+        } else {
+            connect(app, &head, stream, &ctx, start);
+        }
+        app.tunnels.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Carry out a CONNECT: take over a listed site's TLS, or tunnel.
+fn connect(app: &App, head: &Head, mut stream: Prefixed<TcpStream>, ctx: &Ctx, start: Instant) {
+    let done = |status: u16, sent: u64, note: String, kind: &'static str| {
+        log(app, start, ctx.client, "CONNECT", &head.target, status, sent, &note, kind, Stat::default());
     };
+    let Some((host, port)) = proxy::connect_target(&head.target) else {
+        proxy::refuse(&mut stream, 400, "CONNECT needs host:port.");
+        return done(400, 0, "bad target".into(), "tunnel");
+    };
+    if let Some(ca) = &app.ca
+        && proxy::listed(&app.list, &host)
+    {
+        let cfg = match ca.server_config(&host) {
+            Ok(c) => c,
+            Err(e) => {
+                proxy::refuse(&mut stream, 502, &e);
+                return done(502, 0, e, "connect");
+            }
+        };
+        let tls = match proxy::accept_tls(stream, cfg) {
+            Ok(t) => t,
+            // Most often the device does not have Angel's CA.
+            Err(e) => return done(200, 0, format!("tls failed: {e} (is /ca.pem installed?)"), "connect"),
+        };
+        done(200, 0, "intercept".into(), "connect");
+        let inner = Ctx { client: ctx.client, local: ctx.local, site: Some(proxy::Site { host, port }) };
+        let mut rd = BufReader::new(tls);
+        requests(app, &mut rd, &inner);
+        let tls = rd.get_mut();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        return;
+    }
+    if !proxy::TUNNEL_PORTS.contains(&port) {
+        proxy::refuse(&mut stream, 403, "Angel only tunnels to ports 443 and 8443.");
+        return done(403, 0, "port".into(), "tunnel");
+    }
+    let up = match proxy::dial(&host, port, app.opts.allow_private) {
+        Ok(u) => u,
+        Err(e) => {
+            let code = if e.kind() == io::ErrorKind::PermissionDenied { 403 } else { 502 };
+            proxy::refuse(&mut stream, code, &format!("{host}: {e}"));
+            return done(code, 0, e.to_string(), "tunnel");
+        }
+    };
+    if stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+        return;
+    }
+    match proxy::tunnel(stream, up) {
+        Ok((up, down)) => done(200, down, format!("tunnel up={}KB", up / 1024), "tunnel"),
+        Err(e) => done(200, 0, format!("tunnel: {e}"), "tunnel"),
+    }
+}
+
+/// Serve requests on a connection until it closes, the client is
+/// done, or (on a plain connection) a CONNECT arrives.
+fn requests<S: Read + Write>(app: &App, rd: &mut BufReader<S>, ctx: &Ctx) -> Exit {
+    loop {
+        let head = match http::read_head(rd) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Exit::Close,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    let _ = http::write_response(rd.get_mut(), 400, &[], b"Bad request.\n", false, false);
+                }
+                return Exit::Close;
+            }
+        };
+        let start = Instant::now();
+        app.trackers.refresh();
+        if app.opts.local_only && !is_loopback(ctx.client.ip()) {
+            let r = Reply::error(403, "This angel only serves its own machine.", None);
+            finish(app, rd.get_mut(), &head, &head.target, r, false, "", ctx, start, None);
+            return Exit::Close;
+        }
+        let keep = match proxy::classify(&app.list, app.opts.proxy, &head, ctx.site.as_ref(), ctx.local) {
+            Target::Connect => return Exit::Connect(head, start),
+            Target::Angel { target, root, proxied } => local(app, rd, &head, target, proxied, &root, ctx, start),
+            Target::Direct { url, root } => direct(app, rd, &head, &url, &root, ctx, start),
+            Target::Relay { url, listed } => {
+                relay(app, rd, &head, &url, listed, ctx, start);
+                false
+            }
+            Target::Refuse(code, msg) => {
+                finish(app, rd.get_mut(), &head, &head.target, Reply::error(code, msg, None), false, "", ctx, start, None);
+                false
+            }
+        };
+        if !keep {
+            return Exit::Close;
+        }
+    }
+}
+
+/// One of Angel's own pages.  True if the connection can go on.
+#[allow(clippy::too_many_arguments)]
+fn local<S: Read + Write>(
+    app: &App,
+    rd: &mut BufReader<S>,
+    head: &Head,
+    target: String,
+    proxied: bool,
+    root: &str,
+    ctx: &Ctx,
+    start: Instant,
+) -> bool {
+    let mut keep = head.keep_alive();
     let mut req = Req {
-        method: method.clone(),
-        target: path.clone(),
-        host: header("Host"),
-        origin: header("Origin"),
-        referer: header("Referer"),
-        fetch_site: header("Sec-Fetch-Site"),
-        fetch_dest: header("Sec-Fetch-Dest"),
+        method: head.method.clone(),
+        target,
+        host: head.header("Host").map(str::to_string),
+        origin: head.header("Origin").map(str::to_string),
+        referer: head.header("Referer").map(str::to_string),
+        fetch_site: head.header("Sec-Fetch-Site").map(str::to_string),
+        fetch_dest: head.header("Sec-Fetch-Dest").map(str::to_string),
+        local: ctx.local,
+        proxied,
         body: Vec::new(),
     };
-
-    let reply = if app.opts.local_only && !client.is_some_and(|c| is_loopback(c.ip())) {
-        Reply::error(403, "This angel only serves its own machine.", None)
-    } else if method != Method::Get && method != Method::Head && method != Method::Post {
-        Reply::error(405, "Only GET and POST are supported.", None)
-    } else if method == Method::Post
-        && let Err(e) = rq.as_reader().take(BODY_LIMIT).read_to_end(&mut req.body)
-    {
-        Reply::error(400, &format!("Could not read the request: {e}"), None)
-    } else {
-        // A panic (say, inside the extractor) must not take the worker
-        // thread with it.
-        let ip = client.map(|c| c.ip());
-        panic::catch_unwind(AssertUnwindSafe(|| route(app, &req, ip)))
-            .unwrap_or_else(|_| Reply::error(500, "Angel hit an internal error on this page.", None))
+    let reply = match head.body_len() {
+        Err(code) => {
+            keep = false;
+            Reply::error(code, "Angel only takes request bodies with a Content-Length.", None)
+        }
+        Ok(n) if n > BODY_LIMIT => {
+            keep = false;
+            Reply::error(413, "The request is too large.", None)
+        }
+        Ok(n) => {
+            if n > 0 && http::has_token(&head.headers, "Expect", "100-continue") {
+                let w = rd.get_mut();
+                let _ = w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").and_then(|()| w.flush());
+            }
+            req.body.resize(n as usize, 0);
+            if let Err(e) = rd.read_exact(&mut req.body) {
+                keep = false;
+                Reply::error(400, &format!("Could not read the request: {e}"), None)
+            } else if !matches!(req.method, Method::Get | Method::Head | Method::Post) {
+                Reply::error(405, "Only GET and POST are supported.", None)
+            } else {
+                let ip = ctx.client.ip();
+                gated(app, || route(app, &req, Some(ip)))
+            }
+        }
     };
+    let target = if proxied { proxied_target(ctx, head) } else { req.target.clone() };
+    finish(app, rd.get_mut(), head, &target, reply, keep, root, ctx, start, None) && keep
+}
 
+/// Run a handler through the gate, catching a panic (say, inside the
+/// extractor) so it does not take the connection's thread with it.
+fn gated(app: &App, f: impl FnOnce() -> Reply) -> Reply {
+    match app.gate.run(|| panic::catch_unwind(AssertUnwindSafe(f))) {
+        Some(Ok(r)) => r,
+        Some(Err(_)) => Reply::error(500, "Angel hit an internal error on this page.", None),
+        None => Reply::error(503, "Angel is too busy; try again in a moment.", None),
+    }
+}
+
+/// The full address of a request made under a site's address.
+fn proxied_target(ctx: &Ctx, head: &Head) -> String {
+    match &ctx.site {
+        Some(s) if s.port == 443 => format!("https://{}{}", s.host, head.target),
+        Some(s) => format!("https://{}:{}{}", s.host, s.port, head.target),
+        None => head.target.clone(),
+    }
+}
+
+/// A listed site's page, rendered.  True if the connection can go on.
+fn direct<S: Read + Write>(app: &App, rd: &mut BufReader<S>, head: &Head, url: &Url, root: &str, ctx: &Ctx, start: Instant) -> bool {
+    let reply = gated(app, || read(app, url.as_str(), DIRECT));
+    if reply.pass {
+        relay(app, rd, head, url, true, ctx, start);
+        return false;
+    }
+    let keep = head.keep_alive();
+    finish(app, rd.get_mut(), head, url.as_str(), reply, keep, root, ctx, start, Some("direct")) && keep
+}
+
+fn relay<S: Read + Write>(app: &App, rd: &mut BufReader<S>, head: &Head, url: &Url, listed: bool, ctx: &Ctx, start: Instant) {
+    let st = Stat { site: url.host_str().map(sitelist::registrable), ..Stat::default() };
+    let method = head.method.to_string();
+    match proxy::relay(rd, head, url, listed, &app.tls, app.opts.allow_private) {
+        Ok(r) => log(app, start, ctx.client, &method, url.as_str(), r.status, r.sent, &r.note, "relay", st),
+        // The client went away mid-answer.
+        Err((0, e)) => log(app, start, ctx.client, &method, url.as_str(), 0, 0, &e, "relay", st),
+        Err((code, e)) => {
+            let r = Reply::error(code, &e, Some(url)).stat(st);
+            finish(app, rd.get_mut(), head, url.as_str(), r, false, "", ctx, start, Some("relay"));
+        }
+    }
+}
+
+/// Write a reply and log it.  False if the connection broke.
+#[allow(clippy::too_many_arguments)]
+fn finish<W: Write>(
+    app: &App,
+    w: &mut W,
+    head: &Head,
+    target: &str,
+    reply: Reply,
+    keep: bool,
+    root: &str,
+    ctx: &Ctx,
+    start: Instant,
+    kind_of: Option<&'static str>,
+) -> bool {
     let status = reply.status;
-    let len = reply.body.len();
     let note = reply.note.clone();
     let stat = (*reply.stat).clone();
-    if let Err(e) = rq.respond(build(reply)) {
+    let html = reply.content_type.starts_with("text/html");
+    let headers = response_headers(&reply);
+    let body = match std::str::from_utf8(&reply.body) {
+        Ok(s) if html => pages::unroot(s, root).into_bytes(),
+        _ => reply.body,
+    };
+    let len = body.len();
+    let ok = http::write_response(w, status, &headers, &body, head.method == Method::Head, keep);
+    if let Err(e) = &ok
+        && !matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+    {
         eprintln!("angel: respond: {e}");
     }
+    let kind = kind_of.unwrap_or_else(|| kind(target));
+    log(app, start, ctx.client, &head.method.to_string(), target, status, len as u64, &note, kind, stat);
+    ok.is_ok()
+}
 
+/// The log line and the statistics row.
+#[allow(clippy::too_many_arguments)]
+fn log(
+    app: &App,
+    start: Instant,
+    client: SocketAddr,
+    method: &str,
+    target: &str,
+    status: u16,
+    sent: u64,
+    note: &str,
+    kind: &'static str,
+    stat: Stat,
+) {
     let total = start.elapsed().as_millis() as u64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let who = client.map(|c| c.ip().to_string()).unwrap_or_else(|| "-".into());
-    eprintln!("{now} {who} {method} {path} {status} {len} {total}ms{}{note}", if note.is_empty() { "" } else { " " });
+    let who = client.ip();
+    eprintln!("{now} {who} {method} {target} {status} {sent} {total}ms{}{note}", if note.is_empty() { "" } else { " " });
     app.stats.record(Row {
         time: now,
-        client: client.map(|c| c.ip()),
+        client: Some(who),
         method: method.to_string(),
-        kind: kind(&path),
-        target: path,
+        kind,
+        target: target.to_string(),
         status,
-        sent: len as u64,
+        sent,
         total_ms: total,
         stat,
     });
@@ -322,17 +637,14 @@ fn kind(target: &str) -> &'static str {
         "list" => "list",
         "stats" => "stats",
         "angel.css" | "angel-page.css" => "static",
+        "proxy.pac" | "ca.pem" => "setup",
         _ => "other",
     }
 }
 
-fn build(r: Reply) -> Response<Cursor<Vec<u8>>> {
-    let mut resp = Response::from_data(r.body).with_status_code(r.status);
-    let mut add = |k: &str, v: &str| {
-        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            resp.add_header(h);
-        }
-    };
+fn response_headers(r: &Reply) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |k: &str, v: &str| out.push((k.to_string(), v.to_string()));
     add("Content-Type", r.content_type);
     let has = |name: &str| r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     if !has("Content-Security-Policy") {
@@ -349,7 +661,7 @@ fn build(r: Reply) -> Response<Cursor<Vec<u8>>> {
     if !cache {
         add("Cache-Control", "no-store");
     }
-    resp
+    out
 }
 
 fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
@@ -368,6 +680,15 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
         };
     }
 
+    // The bar on a page shown through the proxy.
+    if req.proxied {
+        if let Some(rest) = raw.strip_prefix("/reload/direct/") {
+            return reload(app, rest, DIRECT);
+        }
+        if let Some(rest) = raw.strip_prefix("/clear/direct/") {
+            return clear(app, req, rest, DIRECT);
+        }
+    }
     for word in VIEWS {
         if let Some(rest) = raw.strip_prefix(&format!("/{word}/")) {
             return read(app, rest, word);
@@ -441,6 +762,18 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
             r.headers.push(("Cache-Control", "max-age=3600".into()));
             r
         }
+        "/proxy.pac" => {
+            if !app.opts.proxy {
+                return Reply::error(404, "This angel is not a proxy (start it with --proxy).", None);
+            }
+            let entries = app.list.with(|l| l.entries().map(str::to_string).collect::<Vec<_>>());
+            let addr = proxy::pac_addr(req.host.as_deref(), req.local);
+            Reply::text(200, "application/x-ns-proxy-autoconfig", proxy::pac(&entries, &addr))
+        }
+        "/ca.pem" => match &app.ca {
+            Some(ca) => Reply::text(200, "application/x-x509-ca-cert", ca.pem.clone()),
+            None => Reply::error(404, "This angel is not a proxy (start it with --proxy).", None),
+        },
         quiet::NO_POST => no_post(),
         _ => Reply::error(404, "Nothing here.", None),
     }
@@ -472,7 +805,7 @@ const VIEWS: [&str; 5] = ["read", "reader", "page", "article", "headlines"];
 /// What a page address's first word shows for `url`.
 fn resolve(app: &App, word: &str, url: &Url) -> Mode {
     match word {
-        "read" => app.sites.for_host(url.host_str().unwrap_or("")).view.unwrap_or(app.opts.view),
+        "read" | DIRECT => app.sites.for_host(url.host_str().unwrap_or("")).view.unwrap_or(app.opts.view),
         "page" => Mode::Page,
         "article" => Mode::Article,
         "headlines" => Mode::Headlines,
@@ -486,6 +819,7 @@ fn links_word(word: &str) -> &'static str {
     match word {
         "read" => "read",
         "page" => "page",
+        DIRECT => DIRECT,
         _ => "reader",
     }
 }
@@ -513,7 +847,7 @@ fn reload(app: &App, rest: &str, word: &str) -> Reply {
         Err(e) => return Reply::error(400, &e, None),
     };
     app.pages.remove(&page_key(word, resolve(app, word, &url), &url));
-    Reply::redirect(&rewrite::mode_url(word, &url)).note("reload")
+    Reply::redirect(&rewrite::view_url(word, &url)).note("reload")
 }
 
 /// Where a page view form that would POST goes.
@@ -549,8 +883,9 @@ fn clear(app: &App, req: &Req, rest: &str, word: &str) -> Reply {
     let site = sitelist::registrable(host);
     let n = app.fetcher.clear_cookies(host);
     let fixed = !app.sites.for_host(host).cookies.is_empty();
-    let here = rewrite::mode_url(word, &url);
-    Reply::html(200, pages::cleared(&site, n, fixed, &here, &format!("/reload{here}"))).note(format!("cleared={n} {site}"))
+    let back = rewrite::view_url(word, &url);
+    let reload = format!("/reload{}", rewrite::mode_url(word, &url));
+    Reply::html(200, pages::cleared(&site, n, fixed, &back, &reload)).note(format!("cleared={n} {site}"))
 }
 
 fn read(app: &App, rest: &str, word: &str) -> Reply {
@@ -567,12 +902,26 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
             (hit.val, Some(hit.age))
         }
         None => match fetch_page(app, &url, mode, links_word(word), &mut st) {
-            Ok((page, size, ttl)) => (app.pages.put(&key, page, size, ttl), None),
+            Ok((page, size, ttl)) => {
+                // Through the proxy, the browser is sent on to where
+                // redirects ended up; the page waits for it there.
+                if let Page::Html { orig, .. } = &page
+                    && word == DIRECT
+                    && *orig != url
+                {
+                    app.pages.put(&page_key(word, mode, orig), page.clone(), size, ttl);
+                }
+                (app.pages.put(&key, page, size, ttl), None)
+            }
             Err(reply) => return reply.stat(st),
         },
     };
     let cached = age.map(|a| format!(" cache=hit age={}s", a.as_secs())).unwrap_or_default();
     match &*page {
+        // The address the browser shows should be the page's own.
+        Page::Html { orig, .. } if word == DIRECT && *orig != url => {
+            Reply::redirect(orig.as_str()).note(format!("moved{cached}")).stat(st)
+        }
         Page::Html { html, info, orig, page } => {
             let here = rewrite::mode_url(word, &url);
             let (reload, clear) = (format!("/reload{here}"), format!("/clear{here}"));
@@ -581,12 +930,15 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
             let listed = app.list.with(|l| !l.matching(host).is_empty());
             // A page view that fell back to the reader has no page
             // view to switch to.
+            // Through the proxy, the other view is on Angel's own
+            // address.
+            let root = if word == DIRECT { pages::ROOT } else { "" };
             let switch = if *page {
-                Some(("reader view", rewrite::mode_url("reader", &url)))
+                Some(("reader view", format!("{root}{}", rewrite::mode_url("reader", &url))))
             } else if mode == Mode::Page {
                 None
             } else {
-                Some(("page view", rewrite::mode_url("page", &url)))
+                Some(("page view", format!("{root}{}", rewrite::mode_url("page", &url))))
             };
             let slot = pages::bar_slot(
                 &reload,
@@ -600,9 +952,20 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
             // Only the first: a page's own text could hold the marker.
             let html = html.replacen(pages::BAR_SLOT, &slot, 1);
             let mut r = Reply::html(200, html).note(format!("{info}{cached}")).stat(st);
-            if *page {
-                r.headers.push(("Content-Security-Policy", pages::PAGE_CSP.into()));
+            let csp = if *page { pages::PAGE_CSP } else { pages::CSP };
+            if word == DIRECT {
+                // Under the site's address 'self' is the site, and its
+                // (GET) forms may go to other sites as their links do.
+                r.headers.push(("Content-Security-Policy", csp.replace("form-action 'self'", "form-action 'self' https: http:")));
+            } else if *page {
+                r.headers.push(("Content-Security-Policy", csp.into()));
             }
+            r
+        }
+        // Not a page: the proxy passes the request to the site.
+        Page::Redirect { .. } if word == DIRECT => {
+            let mut r = Reply::html(200, String::new()).stat(st);
+            r.pass = true;
             r
         }
         Page::Redirect { to, note } => Reply::redirect(to).note(format!("{note}{cached}")).stat(st),
@@ -769,6 +1132,7 @@ fn proxied(app: &App, rest: &str, sub: Sub) -> Reply {
         headers,
         note: format!("{}{cached}", img.note),
         stat: Box::new(st),
+        pass: false,
     }
 }
 

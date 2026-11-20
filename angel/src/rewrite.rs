@@ -4,7 +4,11 @@
 //! `/font/`.
 //!
 //! Rewritten URLs are root-relative (`/read/https://...`) so they
-//! work whatever host name the client used to reach us.
+//! work whatever host name the client used to reach us.  In proxy
+//! mode ([`DIRECT`]) links stay the original addresses, since the
+//! browser comes back through Angel by itself, while images and
+//! stylesheets stay root-relative: the proxy answers those paths on
+//! every site it shows.
 
 use url::Url;
 
@@ -46,7 +50,17 @@ pub fn link(base: &Url, href: &str, view: &str) -> Option<String> {
     if clean::is_direct(&abs) {
         return Some(abs.to_string());
     }
-    Some(mode_url(view, &abs))
+    Some(view_url(view, &abs))
+}
+
+/// The links word of a page shown through the proxy: links are left
+/// as the original addresses.
+pub const DIRECT: &str = "direct";
+
+/// Where a link to `u` goes from a page whose links word is `view`:
+/// `/<view>/<url>`, or for [`DIRECT`] the URL itself.
+pub fn view_url(view: &str, u: &Url) -> String {
+    if view == DIRECT { u.to_string() } else { mode_url(view, u) }
 }
 
 /// Rewrite an `<img src>`.  Placeholders (data: URIs) are dropped,
@@ -154,6 +168,9 @@ mod tests {
         assert_eq!(link1(&b, "https://www.bbc.com/reel/video/p0x/watch").unwrap(), "https://www.bbc.com/reel/video/p0x/watch");
         assert_eq!(link1(&b, "https://www.bbc.com/reel/article/x").unwrap(), "/read/https://www.bbc.com/reel/article/x");
         assert_eq!(link1(&b, "https://www.notbbc.com/reel/video/x").unwrap(), "/read/https://www.notbbc.com/reel/video/x");
+        // Through the proxy, links stay the original addresses.
+        assert_eq!(link(&b, "/a?utm_source=x", DIRECT).unwrap(), "https://www.example.com/a");
+        assert_eq!(link(&b, "#top", DIRECT).unwrap(), "#top");
     }
 
     #[test]

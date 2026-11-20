@@ -32,6 +32,81 @@ pub fn preclean(doc: &Document, base: &Url) {
     unwrap_images(doc);
 }
 
+/// How many rounds of [`suspense`] at most: each can reveal more
+/// boundaries inside what it moved in.
+const SUSPENSE_ROUNDS: usize = 20;
+
+/// Put React's streamed content where its script would.  A streamed
+/// page is sent with each slow part as a fallback (often a "skeleton"
+/// of gray boxes) between `<!--$?-->` and `<!--/$-->`, led by
+/// `<template id="B:n">`; the real part follows later in
+/// `<div hidden id="S:n">`, and a script (`$RC`) swaps it in.  A
+/// segment (`$RS`) is the same with `<template id="P:n">` and no
+/// fallback.  Without the script, the boxes stay and the content stays
+/// hidden.  Run before anything drops `[hidden]` or `<template>`.
+pub fn suspense(doc: &Document) {
+    for _ in 0..SUSPENSE_ROUNDS {
+        let mut moved = false;
+        for t in doc.select("template[id^=\"B:\"], template[id^=\"P:\"]").nodes() {
+            let id = t.attr_or("id", "").to_string();
+            let sid = format!("S:{}", &id[2..]);
+            let Some(seg) = doc.select(&format!("div[hidden][id=\"{sid}\"]")).nodes().first().copied() else {
+                continue;
+            };
+            // Not when the template is inside the content to move.
+            if t.ancestors(None).iter().any(|a| a.id == seg.id) {
+                continue;
+            }
+            let at = if id.starts_with("P:") {
+                *t
+            } else {
+                let Some(open) = t.prev_sibling().filter(|c| c.is_comment() && c.html().as_ref() == "<!--$?-->") else {
+                    continue;
+                };
+                // The fallback: up to the boundary's own end marker.
+                let mut depth = 0;
+                let mut next = open.next_sibling();
+                while let Some(n) = next {
+                    if n.is_comment() {
+                        match n.html().as_ref() {
+                            "<!--/$-->" if depth == 0 => break,
+                            "<!--/$-->" => depth -= 1,
+                            "<!--$-->" | "<!--$?-->" | "<!--$!-->" => depth += 1,
+                            _ => {}
+                        }
+                    }
+                    next = n.next_sibling();
+                    n.remove_from_parent();
+                }
+                match next {
+                    Some(end) => end,
+                    None => {
+                        // No end marker: put it after the opener.
+                        let Some(parent) = open.parent() else { continue };
+                        for c in seg.children() {
+                            parent.append_child(&c);
+                        }
+                        seg.remove_from_parent();
+                        moved = true;
+                        continue;
+                    }
+                }
+            };
+            for c in seg.children() {
+                at.insert_before(&c);
+            }
+            if id.starts_with("P:") {
+                at.remove_from_parent();
+            }
+            seg.remove_from_parent();
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
 fn remove_display_none(doc: &Document) {
     for n in doc.select("[style]").nodes() {
         let style: String = n
@@ -591,6 +666,39 @@ mod tests {
             "<img alt=\"p\" src=\"https://example.com/p-900.webp\">"
         );
         assert_eq!(run("<img alt=gone>"), "");
+    }
+
+    fn streamed(html: &str) -> String {
+        let doc = Document::from(html);
+        suspense(&doc);
+        doc.select("body").inner_html().to_string()
+    }
+
+    #[test]
+    fn react_streaming() {
+        // A boundary's fallback (with a nested boundary in it) gives
+        // way to its content, which has a boundary of its own.
+        assert_eq!(
+            streamed(
+                "<main><!--$?--><template id=\"B:0\"></template><div class=sk><!--$--><i></i><!--/$--></div><!--/$--></main>\
+                 <p>after</p>\
+                 <div hidden id=\"S:0\"><h1>Title</h1><!--$?--><template id=\"B:1\"></template><b>wait</b><!--/$--></div>\
+                 <div hidden id=\"S:1\"><p>Body</p></div>\
+                 <script>$RC(\"B:0\",\"S:0\")</script>"
+            ),
+            "<main><!--$?--><h1>Title</h1><!--$?--><p>Body</p><!--/$--><!--/$--></main><p>after</p>\
+                 <script>$RC(\"B:0\",\"S:0\")</script>"
+        );
+        // A segment.
+        assert_eq!(
+            streamed("<div><template id=\"P:3\"></template></div><div hidden id=\"S:3\"><p>x</p></div>"),
+            "<div><p>x</p></div>"
+        );
+        // No content sent: left alone.
+        assert_eq!(
+            streamed("<div><!--$?--><template id=\"B:5\"></template><b>wait</b><!--/$--></div>"),
+            "<div><!--$?--><template id=\"B:5\"></template><b>wait</b><!--/$--></div>"
+        );
     }
 
     #[test]

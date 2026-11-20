@@ -13,6 +13,7 @@
 //!
 //! `/read/` uses the site's `view` setting, else `--view`.
 
+mod ca;
 mod cache;
 mod charset;
 mod clean;
@@ -20,9 +21,11 @@ mod css;
 mod embedded;
 mod extract;
 mod fetch;
+mod http;
 mod image;
 mod index;
 mod pages;
+mod proxy;
 mod quiet;
 mod render;
 mod rewrite;
@@ -87,6 +90,10 @@ pub struct Opts {
     pub stats_size: usize,
     /// --log: JSON-lines request log.
     pub log: Option<PathBuf>,
+    /// --proxy: act as the browser's HTTP proxy (CONNECT, absolute URLs).
+    pub proxy: bool,
+    /// --ca-dir: where proxy mode keeps its certificate authority.
+    pub ca_dir: PathBuf,
 }
 
 impl Default for Opts {
@@ -113,6 +120,8 @@ impl Default for Opts {
             cookie_jar: None,
             stats_size: 1000,
             log: None,
+            proxy: false,
+            ca_dir: PathBuf::from("data/ca"),
         }
     }
 }
@@ -131,6 +140,11 @@ usage: angel [options]
   --cookie-jar PATH     keep the shared cookie jar in PATH (default: memory)
   --stats-size N        requests kept for /stats (default 1000)
   --log PATH            append a JSON line per request to PATH
+  --proxy               also be the devices' HTTP proxy: listed sites
+                        (HTTPS too) shown through Angel at their own
+                        addresses, everything else passed through;
+                        see /proxy.pac and /ca.pem
+  --ca-dir PATH         where --proxy keeps its CA (default data/ca)
   --user-agent STR      User-Agent sent upstream
   --allow-private       allow fetching private/loopback addresses
   --animated MODE       animated images: drop (default) or first-frame
@@ -172,6 +186,8 @@ fn parse_opts() -> Result<Opts, lexopt::Error> {
             Long("cookie-jar") => o.cookie_jar = Some(PathBuf::from(p.value()?)),
             Long("stats-size") => o.stats_size = p.value()?.parse()?,
             Long("log") => o.log = Some(PathBuf::from(p.value()?)),
+            Long("proxy") => o.proxy = true,
+            Long("ca-dir") => o.ca_dir = PathBuf::from(p.value()?),
             Long("mode") => {
                 o.mode = match p.value()?.string()?.as_str() {
                     "auto" => render::Mode::Auto,

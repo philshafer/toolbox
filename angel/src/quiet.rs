@@ -40,6 +40,7 @@ pub const NO_POST: &str = "/no-post";
 
 pub fn quiet(html: &str, url: &Url, view: &str) -> Quiet {
     let doc = Document::from(html);
+    clean::suspense(&doc);
     // <base href> moves every relative URL; resolve against it, then
     // drop it (it would move Angel's URLs too).
     let base = doc
@@ -335,9 +336,10 @@ fn forms(doc: &Document, base: &Url, view: &str) {
         }
         let action = f.attr_or("action", "").trim().to_string();
         let to = if action.is_empty() {
-            Some(rewrite::mode_url(view, base))
+            Some(rewrite::view_url(view, base))
         } else {
-            rewrite::link(base, &action, view).filter(|t| t.starts_with('/'))
+            // Through the proxy, a form goes to its own address.
+            rewrite::link(base, &action, view).filter(|t| t.starts_with('/') || view == rewrite::DIRECT)
         };
         f.set_attr("action", to.as_deref().unwrap_or(NO_POST));
     }

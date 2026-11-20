@@ -81,7 +81,7 @@ impl Row {
     }
 
     fn is_page(&self) -> bool {
-        matches!(self.kind, "read" | "reader" | "page" | "article" | "headlines") && self.status == 200
+        matches!(self.kind, "read" | "reader" | "page" | "article" | "headlines" | "direct") && self.status == 200
     }
 }
 
@@ -281,7 +281,7 @@ pub fn body(rows: &[Arc<Row>], all: bool, admin: bool) -> String {
     for r in rows {
         let st = &r.stat;
         let url = shown(&r.target);
-        let link = r.method == "GET" && matches!(r.kind, "read" | "reader" | "page" | "article" | "headlines");
+        let link = r.method == "GET" && matches!(r.kind, "read" | "reader" | "page" | "article" | "headlines" | "direct");
         let url_cell = if link {
             format!("<a href=\"{}\" title=\"{}\">{}</a>", esc(&r.target), esc(url), esc(&short(url, 70)))
         } else {

@@ -15,6 +15,18 @@ pub const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'self'; \
 pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
                             font-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// The start of the bar's links to Angel's own pages (home, the list,
+/// the other views).  A page shown through the proxy is served under
+/// the site's own address, where `/` is the site's; the server
+/// replaces this with Angel's own address there ([`unroot`]) and with
+/// nothing everywhere else.
+pub const ROOT: &str = "/~angel-root~";
+
+/// Fill in [`ROOT`]: `root` is `http://host:port`, or empty.
+pub fn unroot(html: &str, root: &str) -> String {
+    html.replace(ROOT, root)
+}
+
 /// Added last to every page-view page.
 pub const PAGE_CSS_PATH: &str = "/angel-page.css";
 
@@ -180,7 +192,7 @@ fn shell_with(title: &str, bar: &str, body: &str, referrer: &str) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"referrer\" content=\"{referrer}\">\n\
          <title>{}</title>\n<link rel=\"stylesheet\" href=\"/angel.css\">\n</head>\n<body>\n\
-         <header class=\"bar\"><a class=\"home\" href=\"/\">angel</a>{bar}</header>\n\
+         <header class=\"bar\"><a class=\"home\" href=\"{ROOT}/\">angel</a>{bar}</header>\n\
          <main>\n{body}\n</main>\n</body>\n</html>\n",
         esc(title)
     )
@@ -198,7 +210,7 @@ pub struct Alt {
 
 fn site_bar(orig: &Url, alt: Option<&Alt>) -> String {
     let alt = alt
-        .map(|a| format!(" <a class=\"alt\" href=\"{}\">{}</a>", esc(&a.href), esc(a.label)))
+        .map(|a| format!(" <a class=\"alt\" href=\"{ROOT}{}\">{}</a>", esc(&a.href), esc(a.label)))
         .unwrap_or_default();
     format!(
         " <span class=\"site\">{}</span>{alt}{BAR_SLOT} <a class=\"orig\" href=\"{}\" rel=\"noreferrer\">open original</a>",
@@ -210,7 +222,7 @@ fn site_bar(orig: &Url, alt: Option<&Alt>) -> String {
 /// The bar at the top of a page-view page.
 pub fn page_bar(orig: &Url) -> String {
     format!(
-        "<div id=\"angel-bar\"><a class=\"home\" href=\"/\">angel</a>{}</div>",
+        "<div id=\"angel-bar\"><a class=\"home\" href=\"{ROOT}/\">angel</a>{}</div>",
         site_bar(orig, None)
     )
 }
@@ -298,7 +310,7 @@ pub fn bar_slot(
         " <a class=\"reload\" href=\"{}\">reload</a>{age} \
          <a class=\"clear\" href=\"{}\" title=\"forget this site's cookies ({held})\">clear</a> \
          {view} \
-         <a class=\"list\" href=\"/{verb}/{}\">{label}</a>",
+         <a class=\"list\" href=\"{ROOT}/{verb}/{}\">{label}</a>",
         esc(reload_href),
         esc(clear_href),
         esc(orig.as_str())
