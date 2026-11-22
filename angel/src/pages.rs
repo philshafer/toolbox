@@ -144,6 +144,8 @@ form.go input[type=text] {
   border: 1px solid var(--rule); background: var(--bg); color: var(--fg);
 }
 form.go button { font: inherit; padding: .4rem 1rem; }
+a.bookmarklet { border: 1px solid; border-radius: .3rem; padding: .1rem .5rem; text-decoration: none; }
+textarea.js { width: 100%; box-sizing: border-box; font: .85em monospace; }
 form.pick { margin: 1rem 0; }
 form.pick label { display: block; padding: .2rem 0; }
 form.pick button, form.alt button { font: inherit; padding: .3rem .9rem; margin-top: .6rem; }
@@ -484,8 +486,10 @@ pub fn error(status: u16, msg: &str, orig: Option<&Url>) -> String {
     shell(status_text(status), &bar, &body)
 }
 
-pub fn front() -> String {
-    let body = "<h1>angel</h1>\n\
+pub fn front(base: &str) -> String {
+    let js = esc(&bookmarklet(base));
+    let body = format!(
+        "<h1>angel</h1>\n\
         <p class=\"muted\">Type or paste an address to read it without the clutter.</p>\n\
         <form class=\"go\" action=\"/read\" method=\"get\">\n\
         <input type=\"text\" name=\"url\" placeholder=\"example.com/some/article\" \
@@ -493,8 +497,45 @@ pub fn front() -> String {
         <button type=\"submit\">Read</button>\n</form>\n\
         <p class=\"muted\">Tip: put <code>/read/</code> in front of any address, as in \
         <code>/read/https://www.bbc.com/news</code>.</p>\n\
-        <p><a href=\"/list\">Site list</a> &middot; <a href=\"/stats\">Statistics</a></p>";
-    shell("angel", "", body)
+        <h2>Bookmarklet</h2>\n\
+        <p>Drag <a class=\"bookmarklet\" href=\"{js}\">Read with Angel</a> to the bookmarks bar; \
+        on a page, click it to read that page with Angel.</p>\n\
+        <p class=\"muted\">On a phone: bookmark any page, edit the bookmark, and \
+        replace its address with this:</p>\n\
+        <p><textarea class=\"js\" readonly rows=\"3\">{js}</textarea></p>\n\
+        <p><a href=\"/list\">Site list</a> &middot; <a href=\"/stats\">Statistics</a></p>"
+    );
+    shell("angel", "", &body)
+}
+
+/// A `javascript:` address that opens the current page in the Angel
+/// at `base` (`scheme://host[:port]`, checked by the caller).
+pub fn bookmarklet(base: &str) -> String {
+    format!("javascript:void(location.href='{base}/read?url='+encodeURIComponent(location.href))")
+}
+
+/// `/` on Angel's plain address when it has an HTTPS one (`base`).
+pub fn setup(base: &str) -> String {
+    let base = esc(base);
+    let body = format!(
+        "<h1>angel</h1>\n\
+        <p>Angel is at <a href=\"{base}/\">{base}/</a>.</p>\n\
+        <p>The first time on a device, install <a href=\"/ca.pem\">Angel's certificate</a> \
+        so the device trusts that address:</p>\n\
+        <ul>\n\
+        <li>iPhone, iPad: open the link in Safari, allow the download, then install it in \
+        Settings (General, VPN &amp; Device Management) and turn it on under General, \
+        About, Certificate Trust Settings.</li>\n\
+        <li>Mac: open it in Keychain Access, then set it to Always Trust.</li>\n\
+        <li>Android: Settings, Security, Encryption &amp; credentials, Install a \
+        certificate, CA certificate.</li>\n\
+        <li>Windows: open it, Install Certificate, Trusted Root Certification \
+        Authorities.</li>\n\
+        <li>Firefox keeps its own list: Settings, Privacy &amp; Security, View \
+        Certificates, Authorities, Import.</li>\n\
+        </ul>"
+    );
+    shell("angel", "", &body)
 }
 
 /// `/stats`, around the body from `stats::body`.

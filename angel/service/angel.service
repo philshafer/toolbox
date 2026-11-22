@@ -1,0 +1,24 @@
+# systemd unit for Angel on a household server.  See README.rst.
+[Unit]
+Description=Angel household readability proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=angel
+Group=angel
+# The data files (angel.list, angel-sites.toml, ca/, ...) live here.
+WorkingDirectory=/var/lib/angel
+ExecStart=/usr/local/bin/angel --listen 0.0.0.0:8080 --proxy \
+    --cookie-jar data/cookies.json --log data/angel.log
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/angel
+
+[Install]
+WantedBy=multi-user.target

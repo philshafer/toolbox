@@ -1,14 +1,16 @@
 #!/bin/sh
 
 DIR=/tmp/phil.md
-rm -fr ${DIR}/md-*.html
-
 mkdir -p ${DIR}
+find ${DIR} -name "md-*.html" -type f  | xargs rm
 
 run_it() {
 echo '<body style="margin-left: 200px;margin-right: 200px;">'
 # python -m markdown "$1"
-npx marked -i "$1"
+# npx marked -i "$1"
+
+python3 -c "import sys, pycmarkgfm; from pycmarkgfm import options; print(pycmarkgfm.gfm_to_html(sys.stdin.read(), options=options.unsafe | options.hardbreaks))" < "$1"
+
 echo '</body>'
 }
 

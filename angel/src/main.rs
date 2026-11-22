@@ -34,8 +34,10 @@ mod server;
 mod sitelist;
 mod sites;
 mod stats;
+mod statics;
 mod synd;
 mod target;
+mod tls;
 mod tracker;
 mod tweet;
 
@@ -92,8 +94,37 @@ pub struct Opts {
     pub log: Option<PathBuf>,
     /// --proxy: act as the browser's HTTP proxy (CONNECT, absolute URLs).
     pub proxy: bool,
-    /// --ca-dir: where proxy mode keeps its certificate authority.
+    /// --ca-dir: where Angel keeps its certificate authority.
     pub ca_dir: PathBuf,
+    /// --static: files served at their own paths.
+    pub static_dir: PathBuf,
+    /// --tls-listen: the HTTPS address; see [`Opts::https_addr`].
+    pub tls_listen: Option<SocketAddr>,
+    /// --no-tls: no HTTPS listener, even on a LAN address.
+    pub no_tls: bool,
+    /// --tls-cert, --tls-key: a real certificate (else the Angel CA's).
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// --tls-name: more names the Angel CA's certificate is made for.
+    pub tls_names: Vec<String>,
+}
+
+/// The HTTPS port when TLS is on by default.
+pub const DEFAULT_TLS_PORT: u16 = 8443;
+
+impl Opts {
+    /// Where to listen for HTTPS: `--tls-listen`, else (TLS by default
+    /// on a household server) `--listen`'s address with port 8443, but
+    /// not for a loopback or `--local-only` angel.
+    pub fn https_addr(&self) -> Option<SocketAddr> {
+        if self.no_tls {
+            return None;
+        }
+        self.tls_listen.or_else(|| {
+            (!self.listen.ip().is_loopback() && !self.local_only)
+                .then(|| SocketAddr::new(self.listen.ip(), DEFAULT_TLS_PORT))
+        })
+    }
 }
 
 impl Default for Opts {
@@ -122,6 +153,12 @@ impl Default for Opts {
             log: None,
             proxy: false,
             ca_dir: PathBuf::from("data/ca"),
+            static_dir: PathBuf::from("static"),
+            tls_listen: None,
+            no_tls: false,
+            tls_cert: None,
+            tls_key: None,
+            tls_names: Vec::new(),
         }
     }
 }
@@ -144,7 +181,17 @@ usage: angel [options]
                         (HTTPS too) shown through Angel at their own
                         addresses, everything else passed through;
                         see /proxy.pac and /ca.pem
-  --ca-dir PATH         where --proxy keeps its CA (default data/ca)
+  --ca-dir PATH         where Angel keeps its CA (default data/ca)
+  --static PATH         files served at their own paths, as
+                        /favicon.ico (default static)
+  --tls-listen ADDR:PORT  HTTPS address (default: on a non-loopback
+                        --listen, the same address, port 8443)
+  --no-tls              no HTTPS
+  --tls-cert PATH       HTTPS certificate chain (PEM) and its key
+  --tls-key PATH        (default: one made by Angel's CA, /ca.pem)
+  --tls-name NAME       a name devices use for Angel, for the CA's
+                        certificate (the machine's name and localhost
+                        are always included)
   --user-agent STR      User-Agent sent upstream
   --allow-private       allow fetching private/loopback addresses
   --animated MODE       animated images: drop (default) or first-frame
@@ -188,6 +235,12 @@ fn parse_opts() -> Result<Opts, lexopt::Error> {
             Long("log") => o.log = Some(PathBuf::from(p.value()?)),
             Long("proxy") => o.proxy = true,
             Long("ca-dir") => o.ca_dir = PathBuf::from(p.value()?),
+            Long("static") => o.static_dir = PathBuf::from(p.value()?),
+            Long("tls-listen") => o.tls_listen = Some(p.value()?.parse()?),
+            Long("no-tls") => o.no_tls = true,
+            Long("tls-cert") => o.tls_cert = Some(PathBuf::from(p.value()?)),
+            Long("tls-key") => o.tls_key = Some(PathBuf::from(p.value()?)),
+            Long("tls-name") => o.tls_names.push(p.value()?.string()?.to_ascii_lowercase()),
             Long("mode") => {
                 o.mode = match p.value()?.string()?.as_str() {
                     "auto" => render::Mode::Auto,
@@ -230,6 +283,11 @@ fn main() -> ExitCode {
         }
     };
 
+    if opts.tls_cert.is_some() != opts.tls_key.is_some() {
+        eprintln!("angel: --tls-cert and --tls-key go together\n{USAGE}");
+        return ExitCode::from(2);
+    }
+
     if let Some(file) = &opts.render {
         tracker::Trackers::open(opts.trackers.clone());
         return render::render_file(file, opts.url.as_deref(), opts.mode, opts.explain, opts.bench);
@@ -241,5 +299,24 @@ fn main() -> ExitCode {
             eprintln!("angel: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_defaults() {
+        let at = |listen: &str| Opts { listen: listen.parse().unwrap(), ..Opts::default() };
+        assert_eq!(at("127.0.0.1:8080").https_addr(), None);
+        assert_eq!(at("192.168.1.5:8080").https_addr(), Some("192.168.1.5:8443".parse().unwrap()));
+        assert_eq!(at("0.0.0.0:80").https_addr(), Some("0.0.0.0:8443".parse().unwrap()));
+        let o = Opts { local_only: true, ..at("0.0.0.0:8080") };
+        assert_eq!(o.https_addr(), None);
+        let o = Opts { no_tls: true, ..at("0.0.0.0:8080") };
+        assert_eq!(o.https_addr(), None);
+        let o = Opts { tls_listen: Some("127.0.0.1:9443".parse().unwrap()), ..at("127.0.0.1:8080") };
+        assert_eq!(o.https_addr(), Some("127.0.0.1:9443".parse().unwrap()));
     }
 }

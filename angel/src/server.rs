@@ -27,6 +27,8 @@ use crate::rewrite::DIRECT;
 use crate::sitelist::{self, SiteList};
 use crate::sites::{self, Sites};
 use crate::stats::{self, Row, Stat, Stats};
+use crate::statics::{self, Found};
+use crate::tls::{self, Certs};
 use crate::tweet::{self, Tweet};
 use crate::tracker::Trackers;
 use crate::{Opts, charset, css, pages, quiet, render, rewrite, target, tracker};
@@ -47,9 +49,64 @@ struct App {
     /// `MAX_TUNNELS`.
     conns: AtomicUsize,
     tunnels: AtomicUsize,
-    /// Proxy mode: the CA, and the TLS settings for relaying to sites.
+    /// The CA (proxy mode, or for Angel's own HTTPS), and the TLS
+    /// settings for relaying to sites.
     ca: Option<Ca>,
     tls: Arc<rustls::ClientConfig>,
+    https: Option<Https>,
+}
+
+/// Angel's own HTTPS address.
+struct Https {
+    addr: SocketAddr,
+    certs: Certs,
+    /// Angel's names ([`tls::names`]).
+    names: Vec<String>,
+    /// `--tls-name`, for a real certificate's name.
+    given: Vec<String>,
+}
+
+impl Https {
+    /// `https://name[:port]` for Angel on this connection: the name the
+    /// device used (`host`) when the certificate is good for it, else
+    /// (a real certificate) the first `--tls-name`, else the address.
+    fn base(&self, host: Option<&str>, local: IpAddr) -> String {
+        let name = host.map(host_part).filter(|h| is_hostname(h)).map(str::to_ascii_lowercase);
+        let name = match (&self.certs, name) {
+            (_, Some(n)) if self.names.contains(&n) => n,
+            (Certs::Own(_), Some(n)) if n.parse::<IpAddr>().is_err() => n,
+            (Certs::Own(_), _) if !self.given.is_empty() => self.given[0].clone(),
+            _ => match local {
+                IpAddr::V6(a) => format!("[{a}]"),
+                a => a.to_string(),
+            },
+        };
+        match self.addr.port() {
+            443 => format!("https://{name}"),
+            p => format!("https://{name}:{p}"),
+        }
+    }
+
+    /// Whether a CONNECT to `host:port` is for this address.
+    fn is_self(&self, host: &str, port: u16, local: IpAddr) -> bool {
+        port == self.addr.port()
+            && (self.names.contains(&host.to_ascii_lowercase())
+                || host.parse::<IpAddr>().is_ok_and(|a| a == local || a.is_loopback()))
+    }
+}
+
+/// The host in a `Host` header, without the port or brackets.
+fn host_part(h: &str) -> &str {
+    match h.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or(r),
+        None => h.rsplit_once(':').map_or(h, |(a, _)| a),
+    }
+}
+
+/// Safe to put back into a page and a script: letters, digits, `.`,
+/// `-`, and `:` (IPv6).
+fn is_hostname(h: &str) -> bool {
+    !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b))
 }
 
 /// The parts of a request the handlers look at.
@@ -66,6 +123,8 @@ struct Req {
     local: SocketAddr,
     /// Asked for under a listed site's address, through the proxy.
     proxied: bool,
+    /// On Angel's HTTPS address.
+    secure: bool,
     /// POST body (form data), capped at `BODY_LIMIT`.
     body: Vec<u8>,
 }
@@ -196,12 +255,26 @@ impl Reply {
 pub fn run(opts: Opts) -> Result<(), String> {
     let listener = TcpListener::bind(opts.listen).map_err(|e| format!("listen {}: {e}", opts.listen))?;
     let min = Duration::from_secs(opts.cache_min * 60);
-    let ca = if opts.proxy {
+    let own = match (&opts.tls_cert, &opts.tls_key) {
+        (Some(c), Some(k)) => Some(tls::load(c, k)?),
+        _ => None,
+    };
+    let https_addr = opts.https_addr();
+    let ca = if opts.proxy || (https_addr.is_some() && own.is_none()) {
         let ca = Ca::open(&opts.ca_dir).map_err(|e| format!("CA: {e}"))?;
-        eprintln!("angel: proxy mode, CA {}", ca.path.display());
+        eprintln!("angel: CA {}{}", ca.path.display(), if opts.proxy { " (proxy mode)" } else { "" });
         Some(ca)
     } else {
         None
+    };
+    let (https, https_listener) = match https_addr {
+        Some(addr) => {
+            let l = TcpListener::bind(addr).map_err(|e| format!("tls-listen {addr}: {e}"))?;
+            let certs = own.map_or(Certs::Ca, Certs::Own);
+            let https = Https { addr, certs, names: tls::names(&opts.tls_names), given: opts.tls_names.clone() };
+            (Some(https), Some(l))
+        }
+        None => (None, None),
     };
     let app = Arc::new(App {
         fetcher: Fetcher::new(&opts.user_agent, opts.allow_private),
@@ -217,6 +290,7 @@ pub fn run(opts: Opts) -> Result<(), String> {
         tunnels: AtomicUsize::new(0),
         ca,
         tls: proxy::client_config(),
+        https,
         opts,
     });
     let n = app.list.with(|l| l.entries().count());
@@ -251,6 +325,24 @@ pub fn run(opts: Opts) -> Result<(), String> {
         if app.opts.proxy { ", proxy" } else { "" },
     );
 
+    if let (Some(h), Some(l)) = (&app.https, https_listener) {
+        let what = match h.certs {
+            Certs::Own(_) => "--tls-cert".to_string(),
+            Certs::Ca => format!("Angel's CA, for {}", h.names.join(", ")),
+        };
+        eprintln!("angel: listening on https://{}/ ({what})", h.addr);
+        let app = Arc::clone(&app);
+        thread::Builder::new()
+            .name("https".into())
+            .spawn(move || accept(&app, l, true))
+            .map_err(|e| format!("spawn: {e}"))?;
+    }
+    accept(&app, listener, false);
+    Ok(())
+}
+
+/// Take connections from a listener (`secure`: Angel's HTTPS one).
+fn accept(app: &Arc<App>, listener: TcpListener, secure: bool) {
     for s in listener.incoming() {
         let tcp = match s {
             Ok(t) => t,
@@ -266,16 +358,15 @@ pub fn run(opts: Opts) -> Result<(), String> {
             proxy::refuse(&mut &tcp, 503, "Angel is too busy.");
             continue;
         }
-        let app = Arc::clone(&app);
+        let app = Arc::clone(app);
         let spawned = thread::Builder::new().name("conn".into()).spawn(move || {
-            plain(&app, tcp);
+            if secure { https(&app, tcp) } else { plain(&app, tcp) }
             app.conns.fetch_sub(1, Ordering::SeqCst);
         });
         if let Err(e) = spawned {
             eprintln!("angel: spawn: {e}");
         }
     }
-    Ok(())
 }
 
 /// Every minute, write the jar out if it changed: to a temporary file
@@ -325,6 +416,8 @@ struct Ctx {
     local: SocketAddr,
     /// Inside a taken-over CONNECT: the site.
     site: Option<proxy::Site>,
+    /// On Angel's HTTPS address.
+    secure: bool,
 }
 
 /// How a connection's request loop ended.
@@ -340,7 +433,7 @@ fn plain(app: &App, tcp: TcpStream) {
     let _ = tcp.set_read_timeout(Some(KEEP_ALIVE));
     let _ = tcp.set_write_timeout(Some(KEEP_ALIVE));
     let _ = tcp.set_nodelay(true);
-    let ctx = Ctx { client, local, site: None };
+    let ctx = Ctx { client, local, site: None, secure: false };
     let mut rd = BufReader::new(tcp);
     if let Exit::Connect(head, start) = requests(app, &mut rd, &ctx) {
         let pre = rd.buffer().to_vec();
@@ -355,6 +448,33 @@ fn plain(app: &App, tcp: TcpStream) {
     }
 }
 
+/// A connection to Angel's HTTPS address.
+fn https(app: &App, tcp: TcpStream) {
+    let (Ok(client), Ok(local)) = (tcp.peer_addr(), tcp.local_addr()) else { return };
+    let _ = tcp.set_read_timeout(Some(KEEP_ALIVE));
+    let _ = tcp.set_write_timeout(Some(KEEP_ALIVE));
+    let _ = tcp.set_nodelay(true);
+    secure(app, tcp, &Ctx { client, local, site: None, secure: true });
+}
+
+/// Angel's HTTPS on `stream`: from its listener, or a CONNECT to it.
+fn secure<S: Read + Write>(app: &App, stream: S, ctx: &Ctx) {
+    let Some(h) = &app.https else { return };
+    let tls = match tls::accept(stream, &h.certs, &h.names, app.ca.as_ref(), ctx.local.ip()) {
+        Ok(t) => t,
+        Err(e) => {
+            // Most often a device without Angel's CA, or a scanner.
+            eprintln!("angel: {} https: {e}", ctx.client);
+            return;
+        }
+    };
+    let mut rd = BufReader::new(tls);
+    requests(app, &mut rd, ctx);
+    let tls = rd.get_mut();
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
 /// Carry out a CONNECT: take over a listed site's TLS, or tunnel.
 fn connect(app: &App, head: &Head, mut stream: Prefixed<TcpStream>, ctx: &Ctx, start: Instant) {
     let done = |status: u16, sent: u64, note: String, kind: &'static str| {
@@ -364,6 +484,16 @@ fn connect(app: &App, head: &Head, mut stream: Prefixed<TcpStream>, ctx: &Ctx, s
         proxy::refuse(&mut stream, 400, "CONNECT needs host:port.");
         return done(400, 0, "bad target".into(), "tunnel");
     };
+    // A device set to use Angel as its proxy for everything.
+    if let Some(h) = &app.https
+        && h.is_self(&host, port, ctx.local.ip())
+    {
+        if stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+            return;
+        }
+        done(200, 0, "angel".into(), "connect");
+        return secure(app, stream, &Ctx { client: ctx.client, local: ctx.local, site: None, secure: true });
+    }
     if let Some(ca) = &app.ca
         && proxy::listed(&app.list, &host)
     {
@@ -380,7 +510,7 @@ fn connect(app: &App, head: &Head, mut stream: Prefixed<TcpStream>, ctx: &Ctx, s
             Err(e) => return done(200, 0, format!("tls failed: {e} (is /ca.pem installed?)"), "connect"),
         };
         done(200, 0, "intercept".into(), "connect");
-        let inner = Ctx { client: ctx.client, local: ctx.local, site: Some(proxy::Site { host, port }) };
+        let inner = Ctx { client: ctx.client, local: ctx.local, site: Some(proxy::Site { host, port }), secure: false };
         let mut rd = BufReader::new(tls);
         requests(app, &mut rd, &inner);
         let tls = rd.get_mut();
@@ -430,10 +560,20 @@ fn requests<S: Read + Write>(app: &App, rd: &mut BufReader<S>, ctx: &Ctx) -> Exi
             finish(app, rd.get_mut(), &head, &head.target, r, false, "", ctx, start, None);
             return Exit::Close;
         }
-        let keep = match proxy::classify(&app.list, app.opts.proxy, &head, ctx.site.as_ref(), ctx.local) {
+        let t = proxy::classify(&app.list, app.opts.proxy && !ctx.secure, &head, ctx.site.as_ref(), ctx.local);
+        if let Target::Angel { target, proxied: false, .. } = &t
+            && let Some(h) = app.https.as_ref().filter(|_| !ctx.secure && !is_loopback(ctx.client.ip()))
+            && let Some(r) = upgrade(h, &head.method, target, head.header("Host"), ctx.local.ip())
+        {
+            if finish(app, rd.get_mut(), &head, target, r, head.keep_alive(), "", ctx, start, None) && head.keep_alive() {
+                continue;
+            }
+            return Exit::Close;
+        }
+        let keep = match t {
             Target::Connect => return Exit::Connect(head, start),
-            Target::Angel { target, root, proxied } => local(app, rd, &head, target, proxied, &root, ctx, start),
-            Target::Direct { url, root } => direct(app, rd, &head, &url, &root, ctx, start),
+            Target::Angel { target, root, proxied } => local(app, rd, &head, target, proxied, &secure_root(app, root, ctx), ctx, start),
+            Target::Direct { url, root } => direct(app, rd, &head, &url, &secure_root(app, root, ctx), ctx, start),
             Target::Relay { url, listed } => {
                 relay(app, rd, &head, &url, listed, ctx, start);
                 false
@@ -447,6 +587,34 @@ fn requests<S: Read + Write>(app: &App, rd: &mut BufReader<S>, ctx: &Ctx) -> Exi
             return Exit::Close;
         }
     }
+}
+
+/// The links in the bar on a page under a site's address go to
+/// Angel's HTTPS address, when it has one.
+fn secure_root(app: &App, root: String, ctx: &Ctx) -> String {
+    match &app.https {
+        Some(h) if !root.is_empty() => h.base(None, ctx.local.ip()),
+        _ => root,
+    }
+}
+
+/// Angel's pages on its plain address when it has an HTTPS one: the
+/// certificate and the proxy settings stay, `/` says how to set up a
+/// device, and other pages move to the HTTPS address.  None: serve as
+/// usual.
+fn upgrade(h: &Https, method: &Method, target: &str, host: Option<&str>, local: IpAddr) -> Option<Reply> {
+    let path = target.split('?').next().unwrap_or(target);
+    if matches!(path, "/ca.pem" | "/proxy.pac" | "/angel.css" | "/favicon.ico") {
+        return None;
+    }
+    if !matches!(method, Method::Get | Method::Head) {
+        return Some(Reply::error(403, "Angel takes changes only on its HTTPS address.", None));
+    }
+    let base = h.base(host, local);
+    if path == "/" && matches!(h.certs, Certs::Ca) {
+        return Some(Reply::html(200, pages::setup(&base)));
+    }
+    Some(Reply::redirect(&format!("{base}{target}")))
 }
 
 /// One of Angel's own pages.  True if the connection can go on.
@@ -472,6 +640,7 @@ fn local<S: Read + Write>(
         fetch_dest: head.header("Sec-Fetch-Dest").map(str::to_string),
         local: ctx.local,
         proxied,
+        secure: ctx.secure,
         body: Vec::new(),
     };
     let reply = match head.body_len() {
@@ -719,7 +888,13 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
         return remove_get(app, rest);
     }
     match path {
-        "/" => Reply::html(200, pages::front()),
+        "/" => {
+            // The Host header goes into the bookmarklet's script.
+            let ok = |h: &&str| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b));
+            let host = req.host.as_deref().filter(ok);
+            let host = host.map_or_else(|| req.local.to_string(), str::to_string);
+            Reply::html(200, pages::front(&format!("{}://{host}", if req.secure { "https" } else { "http" })))
+        }
         "/read" | "/read/" => {
             if query.is_empty() {
                 return Reply::redirect("/");
@@ -772,10 +947,32 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
         }
         "/ca.pem" => match &app.ca {
             Some(ca) => Reply::text(200, "application/x-x509-ca-cert", ca.pem.clone()),
-            None => Reply::error(404, "This angel is not a proxy (start it with --proxy).", None),
+            None => Reply::error(404, "This angel has no certificate authority.", None),
         },
         quiet::NO_POST => no_post(),
-        _ => Reply::error(404, "Nothing here.", None),
+        _ => static_file(app, path),
+    }
+}
+
+/// A file from `--static`, or the 404.
+fn static_file(app: &App, path: &str) -> Reply {
+    match statics::lookup(&app.opts.static_dir, path) {
+        Ok(Found::File { body, mime }) => {
+            let mut r = Reply::html(200, String::new());
+            r.body = body;
+            r.content_type = mime;
+            r.headers.push(("Cache-Control", "max-age=3600".into()));
+            if mime == "image/svg+xml" {
+                r.headers.push(("Content-Security-Policy", SVG_CSP.to_string()));
+            }
+            r
+        }
+        Ok(Found::Missing) => Reply::error(404, "Nothing here.", None),
+        Ok(Found::TooLarge) => Reply::error(413, "The file is too large.", None),
+        Err(e) => {
+            eprintln!("angel: --static {e}");
+            Reply::error(500, "Angel could not read the file.", None)
+        }
     }
 }
 
@@ -1396,4 +1593,74 @@ fn remove_post(app: &App, body: &[u8]) -> Reply {
         format!("Removed {} from the site list.", gone.join(", "))
     };
     Reply::html(200, pages::list_done(&msg, back.as_deref())).note(format!("list remove {}", gone.join(" ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn https(certs: Certs, given: &[&str]) -> Https {
+        let given: Vec<String> = given.iter().map(|s| s.to_string()).collect();
+        Https { addr: "0.0.0.0:8443".parse().unwrap(), certs, names: tls::names(&given), given }
+    }
+
+    /// A stand-in for a real certificate, made in (and `dir` then
+    /// removed) a directory of its own per test.
+    fn own(tag: &str) -> Certs {
+        let dir = std::env::temp_dir().join(format!("angel-srv-{tag}-{}", std::process::id()));
+        let cfg = Ca::open(&dir).unwrap().server_config("angel.example.net").unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        Certs::Own(cfg)
+    }
+
+    #[test]
+    fn https_base() {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let h = https(Certs::Ca, &["angel.lan"]);
+        assert_eq!(h.base(Some("angel.lan:8080"), ip), "https://angel.lan:8443");
+        assert_eq!(h.base(Some("LOCALHOST"), ip), "https://localhost:8443");
+        assert_eq!(h.base(Some("other.lan:8080"), ip), "https://192.168.1.5:8443");
+        assert_eq!(h.base(Some("bad'name"), ip), "https://192.168.1.5:8443");
+        assert_eq!(h.base(None, "fd00::5".parse().unwrap()), "https://[fd00::5]:8443");
+        assert!(h.is_self("192.168.1.5", 8443, ip));
+        assert!(h.is_self("Angel.LAN", 8443, ip));
+        assert!(!h.is_self("192.168.1.5", 443, ip));
+        assert!(!h.is_self("www.bank.com", 8443, ip));
+
+        let h = https(own("base"), &["angel.example.net"]);
+        assert_eq!(h.base(Some("192.168.1.5:8080"), ip), "https://angel.example.net:8443");
+        assert_eq!(h.base(Some("house.example.net"), ip), "https://house.example.net:8443");
+        assert_eq!(h.base(None, ip), "https://angel.example.net:8443");
+    }
+
+    #[test]
+    fn plain_listener_upgrade() {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let h = https(Certs::Ca, &[]);
+        let host = Some("192.168.1.5:8080");
+        for t in ["/ca.pem", "/proxy.pac", "/angel.css", "/favicon.ico"] {
+            assert!(upgrade(&h, &Method::Get, t, host, ip).is_none(), "{t}");
+        }
+        let r = upgrade(&h, &Method::Get, "/", host, ip).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains("https://192.168.1.5:8443/"));
+        let r = upgrade(&h, &Method::Get, "/read/https://example.com/a?b=1", host, ip).unwrap();
+        assert_eq!(r.status, 302);
+        assert_eq!(r.headers[0].1, "https://192.168.1.5:8443/read/https://example.com/a?b=1");
+        assert_eq!(upgrade(&h, &Method::Post, "/add", host, ip).unwrap().status, 403);
+        // With a real certificate there is nothing to set up.
+        let h = https(own("upgrade"), &["angel.example.net"]);
+        let r = upgrade(&h, &Method::Head, "/", host, ip).unwrap();
+        assert_eq!((r.status, r.headers[0].1.as_str()), (302, "https://angel.example.net:8443/"));
+    }
+
+    #[test]
+    fn bookmarklet() {
+        let js = pages::bookmarklet("https://angel.lan:8443");
+        assert_eq!(
+            js,
+            "javascript:void(location.href='https://angel.lan:8443/read?url='+encodeURIComponent(location.href))"
+        );
+        assert!(pages::front("https://angel.lan:8443").contains(&pages::esc(&js)));
+    }
 }

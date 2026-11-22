@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd daemon for Angel on a household server.  See README.rst. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.angel</string>
+  <key>UserName</key>
+  <string>_angel</string>
+  <!-- The data files (angel.list, angel-sites.toml, ca/, ...) live here. -->
+  <key>WorkingDirectory</key>
+  <string>/usr/local/var/angel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/angel</string>
+    <string>--listen</string>
+    <string>0.0.0.0:8080</string>
+    <string>--proxy</string>
+    <string>--cookie-jar</string>
+    <string>data/cookies.json</string>
+    <string>--log</string>
+    <string>data/angel.log</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/angel/angel.err</string>
+</dict>
+</plist>
