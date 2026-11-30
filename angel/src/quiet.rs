@@ -35,7 +35,8 @@ pub struct Quiet {
     pub info: String,
 }
 
-/// Where a quieted page's POST forms go: Angel does not send them on.
+/// Where a quieted page's POST forms go when Angel will not send
+/// them on (see [`simple_post`]).
 pub const NO_POST: &str = "/no-post";
 
 pub fn quiet(html: &str, url: &Url, view: &str) -> Quiet {
@@ -325,12 +326,12 @@ fn pixels(doc: &Document, base: &Url) {
     }
 }
 
-/// GET forms (search boxes) submit through Angel like a link.  Angel
-/// does not pass POSTs to sites, so those go to `NO_POST`, which
-/// says so.
+/// GET forms (search boxes) submit through Angel like a link, and so
+/// do simple POST forms ([`simple_post`]); other POST forms go to
+/// `NO_POST`, which says Angel does not send them.
 fn forms(doc: &Document, base: &Url, view: &str) {
     for f in doc.select("form").nodes() {
-        if f.attr_or("method", "get").trim().eq_ignore_ascii_case("post") {
+        if f.attr_or("method", "get").trim().eq_ignore_ascii_case("post") && !simple_post(doc, f) {
             f.set_attr("action", NO_POST);
             continue;
         }
@@ -343,6 +344,24 @@ fn forms(doc: &Document, base: &Url, view: &str) {
         };
         f.set_attr("action", to.as_deref().unwrap_or(NO_POST));
     }
+}
+
+/// A POST form Angel sends on: form-encoded, and with no password or
+/// file field (its own, or one outside it that names it with `form=`).
+/// Logins and uploads would run as the whole household, with one jar.
+fn simple_post(doc: &Document, f: &NodeRef) -> bool {
+    let enctype = f.attr_or("enctype", "").trim().to_ascii_lowercase();
+    if !enctype.is_empty() && enctype != crate::fetch::FORM {
+        return false;
+    }
+    let id = f.attr_or("id", "").to_string();
+    let field = |n: &NodeRef| {
+        let t = n.attr_or("type", "").trim().to_ascii_lowercase();
+        t == "password" || t == "file"
+    };
+    let inside = Selection::from(*f).select("input").nodes().iter().any(field);
+    let outside = !id.is_empty() && doc.select("input[form]").nodes().iter().any(|n| &*n.attr_or("form", "") == id.as_str() && field(n));
+    !inside && !outside
 }
 
 /// Attributes that only matter to script, or that fetch or send
@@ -499,13 +518,36 @@ mod tests {
     fn form_actions() {
         let q = run("<body><form action=\"/search\"><input name=\"q\"></form>\
                      <form><input name=\"x\"></form>\
-                     <form method=\"POST\" action=\"/add\"><input name=\"entry\"></form>\
                      <form action=\"javascript:go()\"></form></body>");
         let b = body(&q);
         assert!(b.contains("<form action=\"/page/https://www.example.com/search\">"), "{b}");
         assert!(b.contains("<form action=\"/page/https://www.example.com/news/story\">"));
-        assert!(b.contains(&format!("<form method=\"POST\" action=\"{NO_POST}\">")));
         assert!(b.contains(&format!("<form action=\"{NO_POST}\"></form>")));
+    }
+
+    #[test]
+    fn post_forms() {
+        let q = run("<body><form id=\"a\" method=\"post\" action=\"/translate\"><textarea name=\"text\"></textarea></form>\
+                     <form id=\"b\" method=\"POST\" action=\"/add\"><input name=\"entry\"></form>\
+                     <form id=\"c\" method=\"post\" enctype=\"application/x-www-form-urlencoded\"><input name=\"x\"></form>\
+                     <form id=\"d\" method=\"post\" action=\"/login\"><input name=\"u\"><input type=\"Password\" name=\"p\"></form>\
+                     <form id=\"e\" method=\"post\" action=\"/up\"><input type=\"file\" name=\"f\"></form>\
+                     <form id=\"f\" method=\"post\" action=\"/up\" enctype=\"multipart/form-data\"><input name=\"f\"></form>\
+                     <form id=\"g\" method=\"post\" action=\"/x\"><input name=\"u\"></form>\
+                     <input form=\"g\" type=\"password\" name=\"p\"></body>");
+        let b = body(&q);
+        let action = |id: &str| {
+            let at = b.find(&format!("id=\"{id}\"")).unwrap();
+            let tag = &b[b[..at].rfind('<').unwrap()..at + b[at..].find('>').unwrap()];
+            tag.split("action=\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+        };
+        assert_eq!(action("a"), "/page/https://www.example.com/translate", "{b}");
+        // A site's form cannot reach Angel's own /add.
+        assert_eq!(action("b"), "/page/https://www.example.com/add");
+        assert_eq!(action("c"), "/page/https://www.example.com/news/story");
+        for id in ["d", "e", "f", "g"] {
+            assert_eq!(action(id), NO_POST, "{id}");
+        }
     }
 
     #[test]

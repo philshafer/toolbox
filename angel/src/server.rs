@@ -127,6 +127,7 @@ struct Req {
     secure: bool,
     /// POST body (form data), capped at `BODY_LIMIT`.
     body: Vec<u8>,
+    content_type: Option<String>,
 }
 
 const BODY_LIMIT: u64 = 16 * 1024;
@@ -239,6 +240,11 @@ impl Reply {
         let mut r = Reply::html(302, String::new());
         r.headers.push(("Location", to.to_string()));
         r
+    }
+
+    /// 303: get `to` (after a POST).
+    fn see_other(to: &str) -> Reply {
+        Reply { status: 303, ..Reply::redirect(to) }
     }
 
     fn note(mut self, s: impl Into<String>) -> Reply {
@@ -574,6 +580,7 @@ fn requests<S: Read + Write>(app: &App, rd: &mut BufReader<S>, ctx: &Ctx) -> Exi
             Target::Connect => return Exit::Connect(head, start),
             Target::Angel { target, root, proxied } => local(app, rd, &head, target, proxied, &secure_root(app, root, ctx), ctx, start),
             Target::Direct { url, root } => direct(app, rd, &head, &url, &secure_root(app, root, ctx), ctx, start),
+            Target::Post { url, root } => post_direct(app, rd, &head, &url, &secure_root(app, root, ctx), ctx, start),
             Target::Relay { url, listed } => {
                 relay(app, rd, &head, &url, listed, ctx, start);
                 false
@@ -642,26 +649,16 @@ fn local<S: Read + Write>(
         proxied,
         secure: ctx.secure,
         body: Vec::new(),
+        content_type: head.header("Content-Type").map(str::to_string),
     };
-    let reply = match head.body_len() {
-        Err(code) => {
+    let reply = match read_body(rd, head) {
+        Err(r) => {
             keep = false;
-            Reply::error(code, "Angel only takes request bodies with a Content-Length.", None)
+            r
         }
-        Ok(n) if n > BODY_LIMIT => {
-            keep = false;
-            Reply::error(413, "The request is too large.", None)
-        }
-        Ok(n) => {
-            if n > 0 && http::has_token(&head.headers, "Expect", "100-continue") {
-                let w = rd.get_mut();
-                let _ = w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").and_then(|()| w.flush());
-            }
-            req.body.resize(n as usize, 0);
-            if let Err(e) = rd.read_exact(&mut req.body) {
-                keep = false;
-                Reply::error(400, &format!("Could not read the request: {e}"), None)
-            } else if !matches!(req.method, Method::Get | Method::Head | Method::Post) {
+        Ok(body) => {
+            req.body = body;
+            if !matches!(req.method, Method::Get | Method::Head | Method::Post) {
                 Reply::error(405, "Only GET and POST are supported.", None)
             } else {
                 let ip = ctx.client.ip();
@@ -671,6 +668,23 @@ fn local<S: Read + Write>(
     };
     let target = if proxied { proxied_target(ctx, head) } else { req.target.clone() };
     finish(app, rd.get_mut(), head, &target, reply, keep, root, ctx, start, None) && keep
+}
+
+/// The request's body, up to `BODY_LIMIT`; an error means the
+/// connection cannot go on.
+fn read_body<S: Read + Write>(rd: &mut BufReader<S>, head: &Head) -> Result<Vec<u8>, Reply> {
+    let n = match head.body_len() {
+        Err(code) => return Err(Reply::error(code, "Angel only takes request bodies with a Content-Length.", None)),
+        Ok(n) if n > BODY_LIMIT => return Err(Reply::error(413, "The request is too large.", None)),
+        Ok(n) => n,
+    };
+    if n > 0 && http::has_token(&head.headers, "Expect", "100-continue") {
+        let w = rd.get_mut();
+        let _ = w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").and_then(|()| w.flush());
+    }
+    let mut body = vec![0; n as usize];
+    rd.read_exact(&mut body).map_err(|e| Reply::error(400, &format!("Could not read the request: {e}"), None))?;
+    Ok(body)
 }
 
 /// Run a handler through the gate, catching a panic (say, inside the
@@ -701,6 +715,21 @@ fn direct<S: Read + Write>(app: &App, rd: &mut BufReader<S>, head: &Head, url: &
     }
     let keep = head.keep_alive();
     finish(app, rd.get_mut(), head, url.as_str(), reply, keep, root, ctx, start, Some("direct")) && keep
+}
+
+/// A form posted to a listed site through the proxy: sent on with the
+/// shared jar (the device never holds the site's cookies) and the
+/// answer rendered, or the browser sent on to where it redirects.
+fn post_direct<S: Read + Write>(app: &App, rd: &mut BufReader<S>, head: &Head, url: &Url, root: &str, ctx: &Ctx, start: Instant) -> bool {
+    let mut keep = head.keep_alive();
+    let reply = match read_body(rd, head) {
+        Ok(body) => gated(app, || view(app, url.as_str(), DIRECT, Some(&body))),
+        Err(r) => {
+            keep = false;
+            r
+        }
+    };
+    finish(app, rd.get_mut(), head, url.as_str(), reply, keep, root, ctx, start, Some("post")) && keep
 }
 
 fn relay<S: Read + Write>(app: &App, rd: &mut BufReader<S>, head: &Head, url: &Url, listed: bool, ctx: &Ctx, start: Instant) {
@@ -748,6 +777,8 @@ fn finish<W: Write>(
         eprintln!("angel: respond: {e}");
     }
     let kind = kind_of.unwrap_or_else(|| kind(target));
+    // A form sent on to a site (`post_form`).
+    let kind = if head.method == Method::Post && VIEWS.contains(&kind) { "post" } else { kind };
     log(app, start, ctx.client, &head.method.to_string(), target, status, len as u64, &note, kind, stat);
     ok.is_ok()
 }
@@ -845,7 +876,10 @@ fn route(app: &App, req: &Req, client: Option<IpAddr>) -> Reply {
             "/add" => add_post(app, &req.body),
             "/remove" => remove_post(app, &req.body),
             quiet::NO_POST => no_post(),
-            _ => Reply::error(405, "POST is only for /add and /remove.", None),
+            _ => match VIEWS.iter().find_map(|w| raw.strip_prefix(&format!("/{w}/")).map(|rest| (*w, rest))) {
+                Some((word, rest)) => post_form(app, req, rest, word),
+                None => Reply::error(405, "POST is only for /add, /remove and page forms.", None),
+            },
         };
     }
 
@@ -1047,11 +1081,12 @@ fn reload(app: &App, rest: &str, word: &str) -> Reply {
     Reply::redirect(&rewrite::view_url(word, &url)).note("reload")
 }
 
-/// Where a page view form that would POST goes.
+/// Where a page view POST form Angel will not send goes.
 fn no_post() -> Reply {
     Reply::error(
         403,
-        "Angel does not send forms on to sites.  Open the original page to use this one.",
+        "Angel does not send sign-in, upload or other special forms on to sites.  \
+         Open the original page to use this one.",
         None,
     )
 }
@@ -1086,6 +1121,23 @@ fn clear(app: &App, req: &Req, rest: &str, word: &str) -> Reply {
 }
 
 fn read(app: &App, rest: &str, word: &str) -> Reply {
+    view(app, rest, word, None)
+}
+
+/// `POST /<view>/<url>`: a simple form (see `quiet::forms`) sent on to
+/// the site.  Its answer is shown once, uncached, or, when the site
+/// redirects to a GET, the browser is sent there (`fetch_page`).
+fn post_form(app: &App, req: &Req, rest: &str, word: &str) -> Reply {
+    let ct = req.content_type.as_deref().unwrap_or("");
+    if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(fetch::FORM) {
+        return Reply::error(415, "Angel only sends on forms of plain fields.", None);
+    }
+    view(app, rest, word, Some(&req.body))
+}
+
+/// A page in a view: from the cache, else fetched (with `post`, the
+/// form posted to it, never cached) and rendered, with the bar.
+fn view(app: &App, rest: &str, word: &str, post: Option<&[u8]>) -> Reply {
     let url = match target::from_path(rest) {
         Ok(u) => u,
         Err(e) => return Reply::error(400, &e, None),
@@ -1093,12 +1145,17 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
     let mode = resolve(app, word, &url);
     let key = page_key(word, mode, &url);
     let mut st = Stat { site: url.host_str().map(sitelist::registrable), ..Stat::default() };
-    let (page, age) = match app.pages.get(&key) {
+    let hit = if post.is_some() { None } else { app.pages.get(&key) };
+    let (page, age) = match hit {
         Some(hit) => {
             st.cache_hit = true;
             (hit.val, Some(hit.age))
         }
-        None => match fetch_page(app, &url, mode, links_word(word), &mut st) {
+        None if post.is_some() => match fetch_page(app, &url, mode, links_word(word), &mut st, post) {
+            Ok((page, _, _)) => (Arc::new(page), None),
+            Err(reply) => return reply.stat(st),
+        },
+        None => match fetch_page(app, &url, mode, links_word(word), &mut st, None) {
             Ok((page, size, ttl)) => {
                 // Through the proxy, the browser is sent on to where
                 // redirects ended up; the page waits for it there.
@@ -1116,7 +1173,7 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
     let cached = age.map(|a| format!(" cache=hit age={}s", a.as_secs())).unwrap_or_default();
     match &*page {
         // The address the browser shows should be the page's own.
-        Page::Html { orig, .. } if word == DIRECT && *orig != url => {
+        Page::Html { orig, .. } if word == DIRECT && *orig != url && post.is_none() => {
             Reply::redirect(orig.as_str()).note(format!("moved{cached}")).stat(st)
         }
         Page::Html { html, info, orig, page } => {
@@ -1169,17 +1226,31 @@ fn read(app: &App, rest: &str, word: &str) -> Reply {
     }
 }
 
-/// Fetch and render: the page, its size, and how long to keep it.
-/// Errors are returned as the reply to send and are not cached.
-fn fetch_page(app: &App, url: &Url, mode: Mode, links: &str, st: &mut Stat) -> Result<(Page, usize, Duration), Reply> {
+/// Fetch (or with `post`, post that form) and render: the page, its
+/// size, and how long to keep it.  Errors, and a POST's redirect, are
+/// returned as the reply to send and are not cached.
+fn fetch_page(app: &App, url: &Url, mode: Mode, links: &str, st: &mut Stat, post: Option<&[u8]>) -> Result<(Page, usize, Duration), Reply> {
     let site = app.sites.for_host(url.host_str().unwrap_or(""));
-    let f = app.fetcher.get(url, HTML_ACCEPT, fetch::HTML_LIMIT, is_html, &site).map_err(|e| fetch_error(e, url))?;
+    let f = match post {
+        Some(body) => app.fetcher.post(url, body, HTML_ACCEPT, fetch::HTML_LIMIT, is_html, &site),
+        None => app.fetcher.get(url, HTML_ACCEPT, fetch::HTML_LIMIT, is_html, &site),
+    }
+    .map_err(|e| fetch_error(e, url))?;
     st.note_fetch(&f);
     if f.status >= 400 {
         let msg = format!("The site answered with HTTP status {}.", f.status);
         return Err(Reply::error(f.status, &msg, Some(&f.url)));
     }
+    // The form's answer is a page to GET: send the browser there, in
+    // the same view, so it can be cached, kept and reloaded.
+    if let Some(loc) = &f.location {
+        return Err(Reply::see_other(&rewrite::view_url(links, loc)).note(format!("post {}", f.status)));
+    }
     let ttl = app.pages.ttl(f.max_age);
+    if f.skipped && post.is_some() {
+        let msg = format!("The site answered the form with {}, not a page.", f.content_type);
+        return Err(Reply::error(502, &msg, Some(&f.url)));
+    }
     if f.skipped {
         // Not HTML (PDF, video, ...): hand the browser the original.
         let to = f.url.to_string();

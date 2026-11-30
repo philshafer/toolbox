@@ -57,6 +57,9 @@ pub enum Target {
     Connect,
     /// A listed site's page, rendered.
     Direct { url: Url, root: String },
+    /// A form (form-encoded) posted to a listed site: Angel sends it
+    /// with the shared jar and renders the answer, as for `Direct`.
+    Post { url: Url, root: String },
     /// Passed to the site as it is (cookies dropped when `listed`).
     Relay { url: Url, listed: bool },
     Refuse(u16, &'static str),
@@ -88,6 +91,11 @@ fn is_document(head: &Head) -> bool {
         Some(d) => d.eq_ignore_ascii_case("document"),
         None => head.header("Accept").is_some_and(|a| a.contains("text/html")),
     }
+}
+
+/// A form-encoded body, the only kind Angel posts itself.
+pub fn is_form(head: &Head) -> bool {
+    head.header("Content-Type").is_some_and(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(fetch::FORM))
 }
 
 /// Is `url` Angel itself (a manually set proxy sends Angel's own
@@ -164,6 +172,9 @@ pub fn classify(
         && !clean::is_direct(&url)
     {
         return Target::Direct { url, root };
+    }
+    if head.method == Method::Post && is_document(head) && is_form(head) && !clean::is_direct(&url) {
+        return Target::Post { url, root };
     }
     Target::Relay { url, listed: true }
 }
@@ -549,6 +560,7 @@ mod tests {
             Target::Angel { target, root, proxied } => format!("angel {target} root={root} proxied={proxied}"),
             Target::Connect => "connect".into(),
             Target::Direct { url, .. } => format!("direct {url}"),
+            Target::Post { url, .. } => format!("post {url}"),
             Target::Relay { url, listed } => format!("relay {url} listed={listed}"),
             Target::Refuse(c, _) => format!("refuse {c}"),
         }
@@ -568,6 +580,13 @@ mod tests {
         assert_eq!(c("GET /news HTTP/1.1\r\nAccept: text/html\r\n\r\n", Some(&site)), "direct https://www.bbc.com/news");
         assert_eq!(c("GET /x.js HTTP/1.1\r\nSec-Fetch-Dest: script\r\n\r\n", Some(&site)), "relay https://www.bbc.com/x.js listed=true");
         assert_eq!(c(&format!("POST /f HTTP/1.1\r\n{doc}\r\n"), Some(&site)), "relay https://www.bbc.com/f listed=true");
+        let form = "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\nContent-Length: 3\r\n";
+        assert_eq!(c(&format!("POST /f HTTP/1.1\r\n{doc}{form}\r\nq=1"), Some(&site)), "post https://www.bbc.com/f");
+        // Script's own POSTs (not a page load), and multipart, are relayed.
+        assert_eq!(c(&format!("POST /f HTTP/1.1\r\nSec-Fetch-Dest: empty\r\n{form}\r\nq=1"), Some(&site)), "relay https://www.bbc.com/f listed=true");
+        let multi = "Content-Type: multipart/form-data; boundary=x\r\nContent-Length: 3\r\n";
+        assert_eq!(c(&format!("POST /f HTTP/1.1\r\n{doc}{multi}\r\nq=1"), Some(&site)), "relay https://www.bbc.com/f listed=true");
+        assert_eq!(c(&format!("POST http://cnn.com/f HTTP/1.1\r\n{doc}{form}\r\nq=1"), None), "relay http://cnn.com/f listed=false");
         assert_eq!(
             c(&format!("GET /reel/video/p0/watch HTTP/1.1\r\n{doc}\r\n"), Some(&site)),
             "relay https://www.bbc.com/reel/video/p0/watch listed=true"

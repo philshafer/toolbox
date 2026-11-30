@@ -81,7 +81,7 @@ impl Row {
     }
 
     fn is_page(&self) -> bool {
-        matches!(self.kind, "read" | "reader" | "page" | "article" | "headlines" | "direct") && self.status == 200
+        matches!(self.kind, "read" | "reader" | "page" | "article" | "headlines" | "direct" | "post") && self.status == 200
     }
 }
 

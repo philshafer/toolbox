@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cookie_store::{CookieStore, RawCookie};
-use ureq::Agent;
 use ureq::config::Config;
 use ureq::http::Uri;
+use ureq::{Agent, RequestBuilder};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::Url;
@@ -118,7 +118,13 @@ pub struct Fetched {
     /// Until the response headers arrived, and reading the body.
     pub wait: Duration,
     pub download: Duration,
+    /// A POST answered with a redirect to a GET (301, 302, 303): where
+    /// to.  The body is not read (`skipped`).
+    pub location: Option<Url>,
 }
+
+/// The form content type, the only body [`Fetcher::post`] sends.
+pub const FORM: &str = "application/x-www-form-urlencoded";
 
 /// `s-maxage` if present, else `max-age`.
 pub fn parse_max_age(cc: &str) -> Option<u64> {
@@ -329,6 +335,34 @@ impl Fetcher {
         want: impl Fn(&str) -> bool,
         site: &Site,
     ) -> Result<Fetched, FetchError> {
+        self.fetch(url, None, accept, limit, want, site)
+    }
+
+    /// POST form data (`body`, [`FORM`]) to `url`, with `url`'s own
+    /// origin as `Origin`.  A 307 or 308 is followed with the same
+    /// POST; a redirect to a GET is not followed but returned in
+    /// `location`.  Otherwise as [`Fetcher::get`].
+    pub fn post(
+        &self,
+        url: &Url,
+        body: &[u8],
+        accept: &str,
+        limit: u64,
+        want: impl Fn(&str) -> bool,
+        site: &Site,
+    ) -> Result<Fetched, FetchError> {
+        self.fetch(url, Some(body), accept, limit, want, site)
+    }
+
+    fn fetch(
+        &self,
+        url: &Url,
+        post: Option<&[u8]>,
+        accept: &str,
+        limit: u64,
+        want: impl Fn(&str) -> bool,
+        site: &Site,
+    ) -> Result<Fetched, FetchError> {
         // A fresh visitor: a jar of its own for this fetch (redirect
         // hops included), dropped after.
         let own;
@@ -343,30 +377,30 @@ impl Fetcher {
         let start = Instant::now();
         let mut cur = url.clone();
         let mut hops = 0;
+        let mut location = None;
         let mut resp = loop {
-            let mut req = self
-                .agent
-                .get(cur.as_str())
-                .header("Accept", accept)
-                .header("Accept-Language", "en-US,en;q=0.5");
-            if let Some(ua) = &site.user_agent {
-                req = req.header("User-Agent", ua);
+            let resp = match post {
+                Some(body) => {
+                    let req = self.agent.post(cur.as_str()).header("Content-Type", FORM).header("Origin", cur.origin().ascii_serialization());
+                    self.prepare(req, accept, site, jar, &cur).send(body)
+                }
+                None => self.prepare(self.agent.get(cur.as_str()), accept, site, jar, &cur).call(),
             }
-            if let Some(c) = cookie_header(jar, &cur) {
-                req = req.header("Cookie", c);
-            }
-            if let Some(d) = self.timeout {
-                req = req.config().timeout_global(Some(d)).build();
-            }
-            let resp = req.call().map_err(classify)?;
+            .map_err(classify)?;
             store_cookies(jar, &cur, &resp);
-            let next = is_redirect(resp.status().as_u16())
+            let code = resp.status().as_u16();
+            let next = is_redirect(code)
                 .then(|| resp.headers().get("location"))
                 .flatten()
                 .and_then(|v| v.to_str().ok())
                 .and_then(|loc| cur.join(loc.trim()).ok())
                 .filter(|u| matches!(u.scheme(), "http" | "https"));
             match next {
+                // The browser makes the GET, at an address of its own.
+                Some(u) if post.is_some() && !matches!(code, 307 | 308) => {
+                    location = Some(u);
+                    break resp;
+                }
                 Some(u) if hops < MAX_REDIRECTS => {
                     hops += 1;
                     cur = u;
@@ -390,7 +424,7 @@ impl Fetcher {
             .get("cache-control")
             .and_then(|v| v.to_str().ok())
             .and_then(parse_max_age);
-        if !want(&content_type) {
+        if location.is_some() || !want(&content_type) {
             let body = Vec::new();
             return Ok(Fetched {
                 status,
@@ -401,6 +435,7 @@ impl Fetcher {
                 max_age,
                 wait,
                 download: Duration::ZERO,
+                location,
             });
         }
         let body = resp
@@ -411,7 +446,22 @@ impl Fetcher {
             .map_err(classify)?;
         let download = start.elapsed() - wait;
 
-        Ok(Fetched { status, url: final_url, content_type, body, skipped: false, max_age, wait, download })
+        Ok(Fetched { status, url: final_url, content_type, body, skipped: false, max_age, wait, download, location })
+    }
+
+    /// The headers every request gets.
+    fn prepare<B>(&self, mut req: RequestBuilder<B>, accept: &str, site: &Site, jar: &Jar, url: &Url) -> RequestBuilder<B> {
+        req = req.header("Accept", accept).header("Accept-Language", "en-US,en;q=0.5");
+        if let Some(ua) = &site.user_agent {
+            req = req.header("User-Agent", ua);
+        }
+        if let Some(c) = cookie_header(jar, url) {
+            req = req.header("Cookie", c);
+        }
+        if let Some(d) = self.timeout {
+            req = req.config().timeout_global(Some(d)).build();
+        }
+        req
     }
 }
 
@@ -450,6 +500,56 @@ mod tests {
         assert_eq!(f.cookie_count("cnn.com"), 1);
         f.load_cookies(&saved).unwrap();
         assert_eq!(f.cookie_count("bbc.co.uk"), 2);
+    }
+
+    /// A POST is re-sent on a 307 and stops at a 303, with the site's
+    /// own origin and the form type; a 200 answer is read.
+    #[test]
+    fn post_redirects() {
+        use std::io::{BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (s, _) = listener.accept().unwrap();
+                let mut rd = BufReader::new(s);
+                let h = crate::http::read_head(&mut rd).unwrap().unwrap();
+                let mut body = vec![0; h.body_len().unwrap() as usize];
+                rd.read_exact(&mut body).unwrap();
+                seen.push(format!(
+                    "{} {} {} {} {}",
+                    h.method,
+                    h.target,
+                    h.header("Origin").unwrap_or("-"),
+                    h.header("Content-Type").unwrap_or("-"),
+                    String::from_utf8(body).unwrap()
+                ));
+                let (code, hdrs, text): (u16, Vec<(String, String)>, &str) = match h.target.as_str() {
+                    "/a" => (307, vec![("Location".into(), "/b".into())], ""),
+                    "/b" => (303, vec![("Location".into(), "/translate/caloroso".into())], ""),
+                    _ => (200, vec![("Content-Type".into(), "text/html".into())], "<p>ok</p>"),
+                };
+                crate::http::write_response(rd.get_mut(), code, &hdrs, text.as_bytes(), false, false).unwrap();
+            }
+            seen
+        });
+        let f = Fetcher::new("test", true);
+        let site = Site::default();
+        let base = format!("http://127.0.0.1:{port}");
+        let got = f.post(&Url::parse(&format!("{base}/a")).unwrap(), b"text=caloroso", "*/*", 1000, |_| true, &site).unwrap();
+        assert_eq!(got.status, 303);
+        assert!(got.skipped && got.body.is_empty());
+        assert_eq!(got.location.unwrap().as_str(), format!("{base}/translate/caloroso"));
+        let got = f.post(&Url::parse(&format!("{base}/c")).unwrap(), b"q=1", "*/*", 1000, |_| true, &site).unwrap();
+        assert_eq!((got.status, got.location, &got.body[..]), (200, None, &b"<p>ok</p>"[..]));
+        let seen = server.join().unwrap();
+        let form = format!("{base} {FORM}");
+        assert_eq!(seen, [
+            format!("POST /a {form} text=caloroso"),
+            format!("POST /b {form} text=caloroso"),
+            format!("POST /c {form} q=1"),
+        ]);
     }
 
     #[test]
