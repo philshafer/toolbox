@@ -1,17 +1,58 @@
 #!/bin/sh
 
+SRC=$0
+BASE=`dirname "$0"`
+
+#OPEN=${MARKDOWN_OPEN:-/usr/bin/qlmanage -p}
+OPEN=${MARKDOWN_OPEN:-open}
+
 DIR=/tmp/phil.md
 mkdir -p ${DIR}
 find ${DIR} -name "md-*.html" -type f  | xargs rm
 
+HTMLTOP1='
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>
+'
+
+HTMLTOP2='</title>
+  <style>
+'
+
+HTMLTOP3='
+  </style>
+</head>
+<body style="margin-left: 200px;margin-right: 200px;" class="markdown-body">
+'
+
+HTMLBOT='
+</body>
+</html>
+'
+
+
 run_it() {
-echo '<body style="margin-left: 200px;margin-right: 200px;">'
+echo "${HTMLTOP1}"
+echo "${1}"
+echo "${HTMLTOP2}"
+cat "$BASE/markdown.css"
+echo "${HTMLTOP3}"
+
 # python -m markdown "$1"
 # npx marked -i "$1"
 
-python3 -c "import sys, pycmarkgfm; from pycmarkgfm import options; print(pycmarkgfm.gfm_to_html(sys.stdin.read(), options=options.unsafe | options.hardbreaks))" < "$1"
+# python3 -c "import sys, pycmarkgfm; from pycmarkgfm import options; print(pycmarkgfm.gfm_to_html(sys.stdin.read(), options=options.unsafe | options.hardbreaks))" < "$1"
 
-echo '</body>'
+# gh api markdown -F mode=gfm -F text=@$1
+# comrak --gfm $1
+
+comrak --gfm --tasklist-classes -e alerts -e footnotes --header-id-prefix "" "$1"
+
+
+echo "${HTMLBOT}"
 }
 
 for file in "$@"; do
@@ -21,7 +62,8 @@ for file in "$@"; do
 
     run_it "$file" > "$out"
 
-    open "$out"
+    ${OPEN} "$out"
+
 done
 
 exit 0
