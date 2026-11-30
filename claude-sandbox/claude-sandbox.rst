@@ -306,6 +306,28 @@ Both sides must be plain paths (no ``=`` or regex).  A regex that
 starts with ``^`` and one side of a rewrite is copied for the other
 side too.
 
+@signal
+-------
+
+::
+
+    @signal target [target ...]
+
+By default the sandbox blocks sending signals (``kill``) to other
+processes.  ``@signal`` allows sending them to each *target*:
+
+==================  ===========================================
+``self``            the process itself
+``pgrp``            its process group
+``children``        its child processes
+``same-sandbox``    any process in this sandbox
+``others``          any process at all
+==================  ===========================================
+
+For example, to let Claude stop the servers and jobs it starts::
+
+    @signal children
+
 Errors
 ------
 
