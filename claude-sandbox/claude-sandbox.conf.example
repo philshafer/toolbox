@@ -2,6 +2,7 @@
 #
 #   [+|-][rwxima] path [path ...]
 #   @rewrite from to
+#   @signal target ...   (self pgrp children same-sandbox others)
 #
 # r=read w=write x=exec i=ioctl m=map-executable a=all
 # "+" always includes "r"; a bare path means "+r".
