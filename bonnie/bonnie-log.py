@@ -747,6 +747,9 @@ extensions = []
 html_css_files = [%(css)r]
 html_static_path = ["_static"]
 exclude_patterns = ["_build"]
+# Code in a transcript is often abridged ("...", a note in prose), so a
+# lexer failure is expected; Sphinx highlights it in relaxed mode anyway
+suppress_warnings = ["misc.highlighting_failure"]
 # One page and no toctree, so the theme's usual "Navigation" sidebar is
 # empty; show this page's own sections (one per turn) instead
 html_sidebars = {"**": ["localtoc.html", "searchbox.html"]}
