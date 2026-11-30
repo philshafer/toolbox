@@ -8,6 +8,9 @@ angel/spike
 angel/target
 angel/tests/fixtures
 
+galleria/Cargo.lock
+galleria/target
+
 *~
 #*
 *.orig
@@ -75,3 +78,4 @@ build
 
 # vi swap files
 *.swp
+galleria/target

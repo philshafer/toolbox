@@ -1,0 +1,115 @@
+:root {
+  --bg: #fafafa;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #e2e2e6;
+  --hover: #ececf0;
+  --link: #0a58ca;
+  --current: #fff3c4;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161618;
+    --fg: #e8e8ea;
+    --muted: #9a9aa0;
+    --line: #2c2c30;
+    --hover: #232327;
+    --link: #7ab0ff;
+    --current: #3a3420;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+}
+
+/* ---- list mode ---- */
+
+.listing {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.crumbs {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 4px 0 12px;
+  word-break: break-all;
+}
+.crumbs a { color: var(--link); text-decoration: none; }
+.crumbs a:hover { text-decoration: underline; }
+.crumbs .sep { color: var(--muted); margin: 0 4px; }
+
+.summary { color: var(--muted); margin-bottom: 8px; }
+
+table.entries {
+  width: 100%;
+  border-collapse: collapse;
+}
+table.entries td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+table.entries td.name {
+  width: 100%;
+  white-space: normal;
+  word-break: break-all;
+}
+table.entries td.date,
+table.entries td.size { color: var(--muted); font-variant-numeric: tabular-nums; }
+table.entries td.size { text-align: right; }
+table.entries tr:hover td { background: var(--hover); }
+table.entries tr.current td { background: var(--current); }
+table.entries a { color: var(--fg); text-decoration: none; display: block; }
+table.entries tr.dir a { color: var(--link); font-weight: 500; }
+table.entries tr.dir a::after { content: "/"; }
+
+.empty, .error { color: var(--muted); padding: 24px 8px; }
+.error { color: #c0392b; }
+
+/* ---- display mode ---- */
+
+.viewer {
+  position: fixed;
+  inset: 0;
+  overflow: auto;
+  display: flex;
+  background: #000;
+  cursor: zoom-in;
+}
+.viewer.zoomed { cursor: zoom-out; }
+.viewer img {
+  /* margin:auto centres the image but still lets it scroll fully
+     when it is larger than the viewport */
+  margin: auto;
+  flex: none;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.info {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 6px 12px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #ddd;
+  font-size: 12px;
+  pointer-events: none;
+  display: flex;
+  gap: 16px;
+  transition: opacity 0.4s;
+}
+.info .name { color: #fff; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.info .grow { flex: 1; }
+.info.hidden { opacity: 0; }
