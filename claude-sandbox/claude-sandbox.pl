@@ -25,6 +25,7 @@
 #   # comment (copied into the profile as ";;")
 #   [+|-][rwxima] path [path ...]
 #   @rewrite from to
+#   @signal target [target ...]
 #
 #   r=file-read*  w=file-write*  x=process-exec  i=file-ioctl
 #   m=file-map-executable  a=all of them
@@ -43,6 +44,8 @@
 #   except in a regex, where it is the usual end anchor.
 #   Symlinks are followed and every path in the chain is emitted.
 #   "@rewrite A B" adds B for every path under A, and vice versa.
+#   "@signal T ..." allows sending signals to each target T: self,
+#   pgrp, others, children, same-sandbox.
 #
 #   Rule order (last match wins): system rules (including "-a ~"),
 #   "+rwxm ${CWD}", the conf file in order, then forced denies.
@@ -118,6 +121,9 @@ my %CAT_NAME = (
 );
 
 my @rewrites;           # [from, to] pairs, from @rewrite directives
+
+# "@signal" targets, as SBPL's "(target ...)" takes them
+my @SIGNAL_TARGETS = qw(self pgrp others children same-sandbox);
 
 # 3. Command dispatcher
 my $cmd = shift @ARGV || 'run';
@@ -427,6 +433,17 @@ sub parse_conf {
         my $ok = eval {
             if ($line =~ /^@(\S*)\s*(.*)$/) {
                 my ($dir, $rest) = ($1, $2);
+                if ($dir eq 'signal') {
+                    my @targets = split ' ', $rest;
+                    die "\@signal needs a target\n" unless @targets;
+                    foreach my $t (@targets) {
+                        die "unknown signal target \"$t\"\n"
+                            unless grep { $_ eq $t } @SIGNAL_TARGETS;
+                    }
+                    push @entries, { kind => 'signal', targets => \@targets,
+                                     src => $src, text => $line };
+                    return 1;
+                }
                 die "unknown directive \"\@$dir\"\n" unless $dir eq 'rewrite';
                 my @t = tokenize($rest);
                 die "\@rewrite needs exactly two paths\n" unless @t == 2;
@@ -785,6 +802,9 @@ EOF
             $out .= "\n";
         } elsif ($r->{kind} eq 'comment') {
             $out .= ";; $r->{text}\n";
+        } elsif ($r->{kind} eq 'signal') {
+            $out .= ";; $r->{src}: $r->{text}\n";
+            $out .= "(allow signal (target $_))\n" foreach @{$r->{targets}};
         } else {
             $out .= emit_rule($r);
         }
