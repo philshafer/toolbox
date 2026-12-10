@@ -53,6 +53,26 @@ table.entries {
   width: 100%;
   border-collapse: collapse;
 }
+table.entries th {
+  padding: 0;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+table.entries th.size { text-align: right; }
+table.entries th button {
+  font: inherit;
+  font-weight: 600;
+  color: var(--muted);
+  background: none;
+  border: none;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+table.entries th button:hover { color: var(--fg); }
+table.entries th button.on { color: var(--fg); }
+/* triangles via CSS escapes: up for ascending, down for descending */
+table.entries th button.asc::after { content: " \25B4"; }
+table.entries th button.desc::after { content: " \25BE"; }
 table.entries td {
   padding: 5px 8px;
   border-bottom: 1px solid var(--line);
