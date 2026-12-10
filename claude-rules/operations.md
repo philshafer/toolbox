@@ -5,8 +5,8 @@
 - Read-only commands like git diff, git status and git log don't need
 your permission
 - I will review all changes and commit them myself
-- Do not modify saved test results, e.g @tests/*/saved/*
-- Do not edit generated headers directly, including any headers under @build
+- Do not modify saved test results, e.g. tests/*/saved/*
+- Do not edit generated headers directly, including any headers under build/
 - Never run "make accept" or "make accept-results"
 
 ## Responsibility
@@ -20,7 +20,7 @@ your permission
 
 If a "build" directory exists, build only under that directory.
 
-- Use "cbuild to configure and build
+- Use "cbuild" to configure and build
   - "cbuild configure" when configure.ac has changed
   - "cbuild full" to build "clean all install"
   - "cbuild" to build "all install"
@@ -42,7 +42,7 @@ completed as part of the activity
 - When all items are complete, report this to me and move the file to
 build/plans/Done/
 - When a decision is made to postpone an item indefinitely, the plan
-will be moved to  build/plans/Postpone/
+will be moved to build/plans/Postpone/
 - When related new items are found, add them to the plan file being
 worked on
 - If the build/plans/ or build/plans/Done directories do not
@@ -53,17 +53,17 @@ compliance, write the rationale into the plan file's completion
 writeup, plus a "Verified:" paragraph listing exactly what was
 tested.
 
-The file build/plans/todo.rst file works a bit differently:
+The file build/plans/todo.rst works a bit differently:
 - When items unrelated to the current plan are found, write them to the
 todo.rst so we don't lose track of them.  Give sufficient context for
 the item, and record when and how it came up along with an indication
 of the severity, complexity, and if the topic needs a more formal plan
 - When items in todo.rst are completed, instead of marking them
 "[DONE]", move them to the file build/plans/Done/Done.rst and tag
-them "[DONE $timestamp]" at the end that file
+them "[DONE $timestamp]" at the end of that file
 
 The goal is to maintain better records of what was done, and ensure
-that work items are not lost or dropped.  Also given a natural
+that work items are not lost or dropped, and to give a natural
 progression of work from "current" to "Done".
 
 # Documentation
@@ -73,5 +73,14 @@ progression of work from "current" to "Done".
 decreases the utility of the writing, since it is less likely to
 be read and more likely to be skimmed or ignored.
 - When writing user-level documentation, describe internals only when
-absolutely required, since it increases the cost of the reader.  If
+absolutely required, since it increases the cost to the reader.  If
 it is required, make the explanation as clear and simple as possible.
+- In rst, a heading's underline is exactly as long as its title.
+- Doc text follows the coding style's rules: no history, ASCII only.
+
+# Session mechanics
+
+- Commands run in zsh, not tcsh; use python3 heredocs for scripted
+  edits.
+- Temporary files go in the scratchpad.  Before overwriting or
+  deleting a file, check what it is, even one you just named.

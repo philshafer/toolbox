@@ -8,12 +8,11 @@ hand.  Golden/accepted test output is mine to bless, by whatever
 mechanism I choose, not something to be updated as a side effect of
 getting a test to pass.
 
-Avoid using "→" or any non-ascii characters.
+Avoid non-ASCII characters, including Unicode arrows (use "->").
 
 Never run destructive or history-rewriting git operations (tag,
 reset --hard, force-push, rebase, amend, branch -D, clean -f,
-checkout/restore that discards changes) without asking me first.
+checkout/restore that discards changes).
 Normal file edits are fine and don't need per-instance confirmation.
-But "git commit" or "git add" are not.  Treat it as read-only.  No
-repo manipulations of any sort (include "git rm", "git mv", etc).
- 
+But "git commit" or "git add" are not.  Treat git as read-only.  No
+repo manipulations of any sort (including "git rm", "git mv", etc).

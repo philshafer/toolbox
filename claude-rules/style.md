@@ -1,9 +1,13 @@
 ---
-description: Apply libxo ("Phil") coding style conventions to this session
+paths:
+  - "**/*.c"
+  - "**/*.h"
+  - "**/*.y"
+  - "**/*.l"
 ---
 
 Apply these conventions to all C code in this session.  When in
-doubt, read the code around the change and match it
+doubt, read the code around the change and match it.
 
 # Philosophy
 
@@ -31,7 +35,7 @@ naming and layout are part of how that works, not decoration.
 - One blank line between functions.  Use blank lines inside a
   function to separate distinct steps, and after a run of
   declarations.
-- Blank lines are not need if the next line tests the initial value:
+- Blank lines are not needed if the next line tests the initial value:
 
 ```
     char *cp = malloc(1);
@@ -111,12 +115,12 @@ Function pointer typedefs end in "_func_t":
 ```
     if (something) {
         one();
-	two();
-	three();
+        two();
+        three();
 
     } else if (that) {
         four();
-	five();
+        five();
     } else
         six();
 ```
@@ -147,7 +151,7 @@ so it can't be mistaken for a new statement:
     for (some_long_type_t pointer = some_function(xxx); valid(pointer);
             pointer = next(pointer)) {
         nested_here();
-	more_here();
+        more_here();
     }
 ```
 
@@ -172,13 +176,16 @@ clearly not a normal nested statement.
         break;
 ```
 
-Yes, is sutble and easily missing; yes, this is really just a problem
+Yes, it's subtle and easily missed; yes, this is really just a problem
 in the C grammar.  But it's a simpler way to handle this.
 
 # Naming
 
 Prefixes are namespaces.  Every typedef, function, macro and struct
-field carries one.
+field carries one.  For the "libxo" library, "xo_" is a suitable
+prefix; choose one that avoids namespace collisions.  In other projects,
+use that project's prefix and its equivalents, and follow the
+existing code where it differs.
 
 - Types: "xo_noun_t" for the typedef, "xo_noun_s" for the struct
   tag (this allows opaque types).
@@ -189,9 +196,9 @@ field carries one.
     (handle plus flags), "_hv" (handle plus va_list), "_d" (DTRT).
     The plain and "_h" forms are one-line wrappers around the
     fullest form, with no logic of their own.
-  - when many variants turn into a common internal function, use
+  - When many variants turn into a common internal function, use
     trailing suffixes to indicate something about the differing
-    arguments 
+    arguments.
 
 - Struct fields take a short prefix from the struct name: "xo_" in
   xo_handle_s, "xb_" in xo_buffer_s, "xs_" in xo_stack_s, "xli_" in
@@ -216,7 +223,7 @@ field carries one.
 - Macros and constants: upper snake case with the subsystem's prefix
   ("XO_BUFSIZ", "XO_MAX_ANCHOR_WIDTH").  Macro parameters start with
   "_": "XSS_TRANSITION(_old, _new)".
-- Truth values are int with TRUE/FALSE; I doesn't use bool.
+- Truth values are int with TRUE/FALSE; this code doesn't use bool.
 
 # Function bodies
 
@@ -259,15 +266,14 @@ field carries one.
 
 # Conditional compilation
 
-- Every "#else" and "#endif" carries a comment naming its macro:
-  "#endif /* LIBXO_NEED_FILTERS */".
+- Every "#else" and "#endif" carries a comment naming the macro its
+  "#if" tested: "#endif /* LIBXO_NEED_FILTERS */".
 - Prefer feature macros (LIBXO_NEED_FILTERS, HAVE_*) to platform
   macros.
 - Keep #ifdefs out of the middle of functions.  Hide the difference
   in a small inline function or macro (see xo_style() and
   xo_text_only()) so the compiler drops the dead code and the logic
   stays readable.
-- Header guards are "#ifndef XO_FILE_H" / "#define XO_FILE_H".
 - Code inside "#if" blocks is indented like the code around it; the
   "#" lines themselves start in column 1.
 
@@ -317,10 +323,31 @@ or:
  /* Op type                                                             */
  /* ------------------------------------------------------------------ */
 
-- In fact, don't make comments with sequences of dashes.  Use whitespace for
-  separation, not "/* -------------- */"
+- In fact, don't make comments with sequences of dashes.  Use
+  whitespace for separation, not "/* -------------- */"
 
 # Files
+
+Include files should have protection from multiple inclusion, using
+the header filename and possibly the library name or library
+prefix (or whatever is needed to avoid collision).  For example
+<libxo/xo_proton.h> might have:
+
+```
+/*
+ * <SPDX line>
+ * Copyright <...>
+ */
+ 
+/**
+ * <description>
+ */
+
+#ifndef XO_PROTON_H
+#define XO_PROTON_H
+/* contents */
+#endif /* XO_PROTON_H */
+```
 
 - Each file starts with the SPDX/copyright block used in the tree,
   ending with the author and date ("Phil Shafer, July 2014"),
@@ -330,15 +357,3 @@ or:
 - Internal headers say they're internal.  Header code that may be
   compiled as C++ keeps the casts C++ needs (such as on
   xo_realloc() results), with a comment saying why.
-
-# Documentation
-
-- In rst, a heading's underline is exactly as long as its title.
-- Doc text follows the same rules: no history, ASCII only.
-
-# Session mechanics
-
-- The shell is tcsh; use bash -c '...' for loops and globs, and
-  python3 heredocs for scripted edits.
-- Temporary files go in the scratchpad.  Before overwriting or
-  deleting a file, check what it is, even one you just named.
