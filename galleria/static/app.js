@@ -16,6 +16,13 @@ const lastViewed = new Map();  // dir -> image name last displayed
 let viewer = null;             // state of display mode, or null
 let routeSeq = 0;              // bumped on every route(), to drop stale loads
 
+// Sort order chosen with the column buttons: { key, desc } or null for
+// the default (name for plain directories, newest first for images).
+// Kept for the tab's session, so it survives visits to rendered pages.
+const SORT_KEY = "galleria-sort";
+let sortChoice = null;
+try { sortChoice = JSON.parse(sessionStorage.getItem(SORT_KEY)); } catch (e) { /* none */ }
+
 // ---------- helpers ----------
 
 function encPath(rel) {
@@ -82,6 +89,53 @@ function currentPath() {
   return decodeURIComponent(location.pathname);
 }
 
+// ---------- sorting ----------
+
+function sortFor(data) {
+  if (sortChoice) return sortChoice;
+  return data.mode === "images" ? { key: "date", desc: true } : { key: "name", desc: false };
+}
+
+function nameCmp(a, b) {
+  const x = a.name.toLowerCase(), y = b.name.toLowerCase();
+  return x < y ? -1 : x > y ? 1 : a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+// Return a copy of the listing with dirs and files sorted.  Directories
+// stay above files; their sizes mean nothing, so they sort by name then.
+function sortListing(data) {
+  const { key, desc } = sortFor(data);
+  const cmp = (dirs) => (a, b) => {
+    let c = 0;
+    if (key === "date") c = a.mtime - b.mtime;
+    else if (key === "size" && !dirs) c = a.size - b.size;
+    if (c === 0) return nameCmp(a, b) * (key === "name" && desc ? -1 : 1);
+    return desc ? -c : c;
+  };
+  return {
+    ...data,
+    dirs: [...data.dirs].sort(cmp(true)),
+    files: [...data.files].sort(cmp(false)),
+  };
+}
+
+function sortLabel(s) {
+  switch (s.key) {
+    case "date": return s.desc ? "newest first" : "oldest first";
+    case "size": return s.desc ? "largest first" : "smallest first";
+    default: return s.desc ? "by name, reversed" : "by name";
+  }
+}
+
+function setSort(key, data) {
+  const cur = sortFor(data);
+  // Same column: flip.  New column: names ascend, dates and sizes
+  // start with the newest/largest.
+  sortChoice = cur.key === key ? { key, desc: !cur.desc } : { key, desc: key !== "name" };
+  try { sessionStorage.setItem(SORT_KEY, JSON.stringify(sortChoice)); } catch (e) { /* ok */ }
+  route();
+}
+
 // ---------- routing ----------
 
 function navigate(url, replace, state) {
@@ -145,13 +199,15 @@ async function showDir(dir) {
   }
   if (seq !== routeSeq) return; // user moved on while we were loading
 
+  const sort = sortFor(data);
+  const raw = data;
+  data = sortListing(data);
   const images = data.mode === "images";
   const nfiles = data.files.length;
   const what = images ? "image" : "file";
   box.append(el("div", { class: "summary" },
     `${data.dirs.length} director${data.dirs.length === 1 ? "y" : "ies"}, ` +
-    `${nfiles} ${what}${nfiles === 1 ? "" : "s"}` +
-    (images ? ", newest first" : "")));
+    `${nfiles} ${what}${nfiles === 1 ? "" : "s"}, ${sortLabel(sort)}`));
 
   if (dir) {
     const parent = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
@@ -164,6 +220,18 @@ async function showDir(dir) {
   }
 
   const table = el("table", { class: "entries" });
+  const head = (key, label) => {
+    const on = sort.key === key;
+    return el("th", { class: key },
+      el("button", {
+        type: "button",
+        class: on ? (sort.desc ? "on desc" : "on asc") : "",
+        title: `Sort by ${key}`,
+        onclick: () => setSort(key, raw),
+      }, label));
+  };
+  table.append(el("thead", {}, el("tr", {},
+    head("name", "Name"), head("date", "Date"), head("size", "Size"))));
   let current = null;
 
   for (const d of data.dirs) {
@@ -204,13 +272,14 @@ async function showImage(dir, name) {
       el("div", { class: "error" }, "Cannot list directory: " + e.message)));
     return;
   }
-  let images = data.files.filter((f) => f.image);
+  // Step through the images in the same order as the listing shows them.
+  let images = sortListing(data).files.filter((f) => f.image);
   let index = images.findIndex((f) => f.name === name);
   if (index < 0) {
     // Maybe the image is new; refresh the listing once.
     try {
       data = await fetchList(dir, true);
-      images = data.files.filter((f) => f.image);
+      images = sortListing(data).files.filter((f) => f.image);
       index = images.findIndex((f) => f.name === name);
     } catch (e) { /* fall through */ }
   }
