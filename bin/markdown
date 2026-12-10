@@ -7,8 +7,53 @@ BASE=`dirname "$0"`
 OPEN=${MARKDOWN_OPEN:-open}
 
 DIR=/tmp/phil.md
-mkdir -p ${DIR}
-find ${DIR} -name "md-*.html" -type f  | xargs rm
+
+usage() {
+    echo "usage: markdown [--render] [--input FILE] [--output FILE] [FILE ...]" 1>&2
+    echo "  --render   just write the HTML (to --output, or stdout); don't open it" 1>&2
+    exit ${1:-1}
+}
+
+RENDER=
+INPUT=
+OUTPUT=
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --render) RENDER=1 ;;
+    -i|--input)
+        [ $# -ge 2 ] || usage
+        INPUT="$2"; shift ;;
+    --input=*) INPUT="${1#--input=}" ;;
+    -o|--output)
+        [ $# -ge 2 ] || usage
+        OUTPUT="$2"; shift ;;
+    --output=*) OUTPUT="${1#--output=}" ;;
+    -h|--help) usage 0 ;;
+    --) shift; break ;;
+    -*) echo "markdown: unknown option: $1" 1>&2; usage ;;
+    *) break ;;
+    esac
+    shift
+done
+
+# --input FILE goes before any other file arguments
+if [ -n "$INPUT" ]; then
+    set -- "$INPUT" "$@"
+fi
+
+if [ $# -eq 0 ]; then
+    echo "markdown: no input file" 1>&2
+    usage
+fi
+if [ -n "$OUTPUT" -a $# -gt 1 ]; then
+    echo "markdown: --output needs a single input file" 1>&2
+    exit 1
+fi
+
+if [ -z "$RENDER" -a -z "$OUTPUT" ]; then
+    mkdir -p ${DIR}
+    find ${DIR} -name "md-*.html" -type f  | xargs rm
+fi
 
 HTMLTOP1='
 <!DOCTYPE html>
@@ -49,21 +94,39 @@ echo "${HTMLTOP3}"
 # gh api markdown -F mode=gfm -F text=@$1
 # comrak --gfm $1
 
-comrak --gfm --tasklist-classes -e alerts -e footnotes --header-id-prefix "" "$1"
+rc=0
+comrak --gfm --tasklist-classes -e alerts -e footnotes --header-id-prefix "" "$1" || rc=1
 
 
 echo "${HTMLBOT}"
+return $rc
 }
 
+status=0
 for file in "$@"; do
 
-    base=`basename "$file"`
-    out="$DIR/md-$base-$$.html"
+    if [ ! -r "$file" ]; then
+        echo "markdown: $file: cannot read file" 1>&2
+        status=1
+        continue
+    fi
 
-    run_it "$file" > "$out"
+    if [ -n "$OUTPUT" ]; then
+        out="$OUTPUT"
+    elif [ -n "$RENDER" ]; then
+        run_it "$file" || status=1
+        continue
+    else
+        base=`basename "$file"`
+        out="$DIR/md-$base-$$.html"
+    fi
 
-    ${OPEN} "$out"
+    run_it "$file" > "$out" || { status=1; continue; }
+
+    if [ -z "$RENDER" ]; then
+        ${OPEN} "$out"
+    fi
 
 done
 
-exit 0
+exit $status
