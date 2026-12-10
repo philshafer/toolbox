@@ -82,3 +82,20 @@ ${DESTDIR}/localedump: localedump/localedump.c ${FORCE}
 install-title: ${DESTDIR}/title
 ${DESTDIR}/title: title/title.c ${FORCE}
 	cc -O -o ${DESTDIR}/title title/title.c
+
+CONFIG_DIR = ~/.config
+
+install-render-config:
+	${MKDIR} -p ${CONFIG_DIR}/galleria
+	ln -s -f ${REPODIR} ${CONFIG_DIR}/.toolbox
+	ln -s -f ../.toolbox/galleria/render.conf ${CONFIG_DIR}/galleria/
+
+GPORT = 8800
+GDIR = .
+
+run-galleria:
+	cd galleria ; cargo run -- --dir ${GDIR} --port ${GPORT}
+
+run-angel:
+	cd angel ; cargo run -- --local-only
+
