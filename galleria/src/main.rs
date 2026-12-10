@@ -6,14 +6,18 @@
 //!   /<dir>/<file>      any other file is served as-is
 //!   /_galleria/list/<dir>   JSON listing of a directory
 //!   /_galleria/raw/<path>   raw file bytes (used for images)
+//!   /_galleria/stat/<path>  change token for a file (used by rendered
+//!                           pages to reload when the source changes)
 //!   /_galleria/app.js, /_galleria/style.css   front end
 
 use std::fs;
 use std::io::{self, Cursor};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -43,12 +47,16 @@ const PATH_ESCAPE: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
+/// Rendered output older than this is removed at startup.
+const MAX_AGE_DAYS: u64 = 14;
+
 struct Opts {
     root: PathBuf,
     bind: String,
     port: u16,
     threads: usize,
     hidden: bool,
+    config: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -64,7 +72,17 @@ options:
   --port N         port to listen on (default 8080)
   --threads N      worker threads (default 8)
   --hidden         show dot files and dot directories
+  --config FILE    renderer configuration
+                   (default ~/.config/galleria/render.conf)
   --help           show this message
+
+Each non-blank, non-comment line of the renderer configuration gives
+a file extension and a shell command that renders such a file into
+HTML.  ${INPUT} and ${OUTPUT} are replaced by the (quoted) source and
+output file names:
+
+  .rst  rst --render --input ${INPUT} --output ${OUTPUT}
+  .md   markdown --render --input ${INPUT} > ${OUTPUT}
 ";
 
 fn parse_args() -> Result<Opts, lexopt::Error> {
@@ -75,6 +93,7 @@ fn parse_args() -> Result<Opts, lexopt::Error> {
         port: 8080,
         threads: 8,
         hidden: false,
+        config: None,
     };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
@@ -84,6 +103,7 @@ fn parse_args() -> Result<Opts, lexopt::Error> {
             Long("port") | Short('p') => o.port = p.value()?.parse()?,
             Long("threads") => o.threads = p.value()?.parse::<usize>()?.max(1),
             Long("hidden") => o.hidden = true,
+            Long("config") => o.config = Some(PathBuf::from(p.value()?)),
             Long("help") | Short('h') => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -98,7 +118,20 @@ fn parse_args() -> Result<Opts, lexopt::Error> {
 struct Ctx {
     root: PathBuf,
     hidden: bool,
+    renderers: Vec<Renderer>,
+    /// Where rendered output goes: /tmp/galleria-${USER}
+    outdir: PathBuf,
 }
+
+/// One line of the renderer configuration.
+struct Renderer {
+    ext: String,     // lower case, without the dot
+    command: String, // shell command, with ${INPUT} and ${OUTPUT}
+}
+
+/// Rendering is serialized; two requests for the same file would
+/// otherwise write the same output file at once.
+static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 fn main() {
     let mut opts = match parse_args() {
@@ -120,6 +153,21 @@ fn main() {
         }
     };
 
+    let renderers = match load_config(opts.config.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("galleria: {e}");
+            std::process::exit(1);
+        }
+    };
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "unknown".into());
+    let outdir = PathBuf::from(format!("/tmp/galleria-{user}"));
+    if !renderers.is_empty() {
+        remove_old_files(&outdir, Duration::from_secs(MAX_AGE_DAYS * 24 * 60 * 60));
+    }
+
     let addr = format!("{}:{}", opts.bind, opts.port);
     let server = match Server::http(&addr) {
         Ok(s) => Arc::new(s),
@@ -133,6 +181,8 @@ fn main() {
     let ctx = Arc::new(Ctx {
         root: opts.root,
         hidden: opts.hidden,
+        renderers,
+        outdir,
     });
     let workers: Vec<_> = (0..opts.threads)
         .map(|_| {
@@ -172,6 +222,8 @@ fn route(ctx: &Ctx, path: &str) -> ResponseBox {
                     list(ctx, rel)
                 } else if let Some(rel) = rest.strip_prefix("raw/") {
                     raw(ctx, rel)
+                } else if let Some(rel) = rest.strip_prefix("stat/") {
+                    stat(ctx, rel)
                 } else {
                     error(404, "not found")
                 }
@@ -193,6 +245,9 @@ fn route(ctx: &Ctx, path: &str) -> ResponseBox {
     }
     if is_image(&full) {
         return text(INDEX_HTML, "text/html; charset=utf-8");
+    }
+    if let Some(r) = renderer_for(ctx, &full) {
+        return render(ctx, r, &full, path);
     }
     send_file(&full)
 }
@@ -322,6 +377,286 @@ fn raw(ctx: &Ctx, rel: &str) -> ResponseBox {
     match resolve(ctx, rel) {
         Some((full, _)) if full.is_file() => send_file(&full),
         _ => error(404, "not found"),
+    }
+}
+
+/// A token that changes whenever the file does: mtime (ns) and size.
+fn change_token(md: &fs::Metadata) -> String {
+    let ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{ns}-{}", md.len())
+}
+
+fn stat(ctx: &Ctx, rel: &str) -> ResponseBox {
+    match resolve(ctx, rel) {
+        Some((full, _)) => match fs::metadata(&full) {
+            Ok(md) => {
+                let mut r = Response::from_string(change_token(&md));
+                r.add_header(header("Content-Type", "text/plain; charset=utf-8"));
+                r.add_header(header("Cache-Control", "no-store"));
+                r.boxed()
+            }
+            Err(e) => io_error(&e),
+        },
+        None => error(404, "not found"),
+    }
+}
+
+// ---------- rendering ----------
+
+fn default_config() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(x) if !x.is_empty() => PathBuf::from(x),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(base.join("galleria").join("render.conf"))
+}
+
+/// Read the renderer configuration.  A missing default file just means
+/// nothing is rendered; a missing --config file is an error.
+fn load_config(explicit: Option<&Path>) -> Result<Vec<Renderer>, String> {
+    let path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => match default_config() {
+            Some(p) => p,
+            None => return Ok(Vec::new()),
+        },
+    };
+    let body = match fs::read_to_string(&path) {
+        Ok(b) => b,
+        Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+
+    let mut out = Vec::new();
+    for (n, line) in body.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (ext, command) = match line.split_once(char::is_whitespace) {
+            Some((e, c)) if !c.trim().is_empty() => (e, c.trim()),
+            _ => {
+                return Err(format!(
+                    "{}:{}: expected \"EXTENSION COMMAND\"",
+                    path.display(),
+                    n + 1
+                ));
+            }
+        };
+        let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        if ext.is_empty() {
+            return Err(format!("{}:{}: empty extension", path.display(), n + 1));
+        }
+        out.push(Renderer {
+            ext,
+            command: command.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn renderer_for<'a>(ctx: &'a Ctx, p: &Path) -> Option<&'a Renderer> {
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    ctx.renderers.iter().find(|r| r.ext == ext)
+}
+
+/// Quote a string for /bin/sh.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// FNV-1a; just needs to be stable, so the same source file always
+/// renders to the same place.
+fn path_hash(p: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in p.as_os_str().as_encoded_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Make a directory that only we can use; refuse one that someone
+/// else has planted (or a symlink) in /tmp.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let md = fs::symlink_metadata(dir)?;
+    let me = std::env::var_os("HOME")
+        .and_then(|h| fs::metadata(h).ok())
+        .map(|m| m.uid());
+    if !md.is_dir() || md.mode() & 0o022 != 0 || me.is_some_and(|u| u != md.uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: not a private directory", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove files under `top` not written in `age`, then any
+/// directories left empty.
+fn remove_old_files(top: &Path, age: Duration) {
+    let Some(cutoff) = SystemTime::now().checked_sub(age) else {
+        return;
+    };
+    fn walk(dir: &Path, top: &Path, cutoff: SystemTime) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(md) = fs::symlink_metadata(&p) else { continue };
+            if md.is_dir() {
+                walk(&p, top, cutoff);
+            } else if md.modified().is_ok_and(|t| t < cutoff) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        if dir != top {
+            let _ = fs::remove_dir(dir); // fails (fine) if not empty
+        }
+    }
+    walk(top, top, cutoff);
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Script added to every rendered page: poll the source file and
+/// reload when it changes, keeping the scroll position.
+fn reload_script(urlpath: &str, token: &str) -> String {
+    let stat = format!("{}stat{}", PREFIX, urlpath);
+    // JSON strings are valid JS; escape "</" so they can't end the script.
+    let js = |s: &str| Value::from(s).to_string().replace("</", "<\\/");
+    format!(
+        r#"
+<script>
+/* added by galleria: reload when the source file changes */
+(function () {{
+  var url = {stat};
+  var seen = {token};
+  var key = "galleria-scroll:" + location.pathname;
+  window.addEventListener("load", function () {{
+    try {{
+      var y = sessionStorage.getItem(key);
+      if (y !== null) {{
+        sessionStorage.removeItem(key);
+        window.scrollTo(0, +y);
+      }}
+    }} catch (e) {{}}
+  }});
+  function poll() {{
+    if (document.hidden) {{ setTimeout(poll, 1000); return; }}
+    fetch(url, {{ cache: "no-store" }}).then(function (r) {{
+      return r.ok ? r.text() : null;
+    }}).then(function (t) {{
+      if (t !== null && t !== seen) {{
+        try {{ sessionStorage.setItem(key, String(window.scrollY)); }} catch (e) {{}}
+        location.reload();
+        return;
+      }}
+      setTimeout(poll, 1000);
+    }}, function () {{ setTimeout(poll, 2000); }});
+  }}
+  setTimeout(poll, 1000);
+}})();
+</script>
+"#,
+        stat = js(&stat),
+        token = js(token),
+    )
+}
+
+/// Insert `script` before the last </body>, or append it.
+fn inject(mut html: String, script: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    match lower.rfind("</body") {
+        Some(i) => html.insert_str(i, script),
+        None => html.push_str(script),
+    }
+    html
+}
+
+fn html_response(code: u16, body: String) -> ResponseBox {
+    Response::from_data(body.into_bytes())
+        .with_status_code(code)
+        .with_header(header("Content-Type", "text/html; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-cache"))
+        .boxed()
+}
+
+/// Run the renderer for `src` and serve the result, with the reload
+/// script added.  Output goes to /tmp/galleria-${USER}/${HASH}/${BASENAME}.html.
+fn render(ctx: &Ctx, r: &Renderer, src: &Path, urlpath: &str) -> ResponseBox {
+    let token = fs::metadata(src).map(|m| change_token(&m)).unwrap_or_default();
+    let script = reload_script(urlpath, &token);
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let fail = |msg: &str| -> ResponseBox {
+        let body = format!(
+            "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
+             <title>{t}: render failed</title></head>\n<body>\n\
+             <h2>Cannot render {t}</h2>\n<pre>{m}</pre>\n\
+             <p>This page reloads when the file changes.</p>\n</body></html>\n",
+            t = html_escape(&name),
+            m = html_escape(msg),
+        );
+        html_response(500, inject(body, &script))
+    };
+
+    let dir = ctx.outdir.join(path_hash(src));
+    if let Err(e) = private_dir(&ctx.outdir).and_then(|()| private_dir(&dir)) {
+        return fail(&format!("{}: {e}", dir.display()));
+    }
+    let out = dir.join(format!("{name}.html"));
+
+    let command = r
+        .command
+        .replace("${INPUT}", &sh_quote(&src.to_string_lossy()))
+        .replace("${OUTPUT}", &sh_quote(&out.to_string_lossy()));
+
+    let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Start clean, so a renderer that fails without writing anything
+    // doesn't leave us serving stale output.
+    let _ = fs::remove_file(&out);
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(&command).stdin(Stdio::null());
+    if let Some(parent) = src.parent() {
+        cmd.current_dir(parent);
+    }
+    let res = match cmd.output() {
+        Ok(res) => res,
+        Err(e) => return fail(&format!("{command}\n{e}")),
+    };
+    let mut msgs = String::from_utf8_lossy(&res.stderr).into_owned();
+    msgs.push_str(&String::from_utf8_lossy(&res.stdout));
+    if !res.status.success() {
+        return fail(&format!("{command}\n{}\n\n{msgs}", res.status));
+    }
+    match fs::read(&out) {
+        Ok(bytes) => {
+            let html = String::from_utf8_lossy(&bytes).into_owned();
+            html_response(200, inject(html, &script))
+        }
+        Err(e) => fail(&format!(
+            "{command}\n{}: {e}\n\n{msgs}",
+            out.display()
+        )),
     }
 }
 
