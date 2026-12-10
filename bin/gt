@@ -373,7 +373,7 @@ case "$op" in
 	;;
 
 
-    force-update|force-pull)
+    force-update|force-up|force-pull)
 	## gt force-update
 	## == Update working copy with repo's changes
 	## == (using "-c pull.rebase=false" to force a merge)
