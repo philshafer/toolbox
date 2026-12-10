@@ -34,26 +34,30 @@ def remove_old_files(top, days = MAX_AGE_DAYS):
          except OSError:
             pass
 
+USAGE = """usage: rst [--render] [-i|--input FILE] [-o|--output FILE] [FILE [OUTPUT]]
+  --render   just write the HTML (to OUTPUT, or stdout); don't open it"""
+
 def main(argv):
    inputfile = ''
    outputfile = ''
-
-   user = os.environ.get("USER") or getpass.getuser()
-   DIR = f"/tmp/{user}-rst"
-   remove_old_files(DIR)
+   render = False
 
    try:
-      opts, args = getopt.getopt(argv,"hi:o:",["ifile=","ofile="])
+      opts, args = getopt.getopt(argv,"hi:o:",
+                                 ["ifile=","ofile=","input=","output=",
+                                  "render","help"])
    except getopt.GetoptError as e:
-      sys.exit(f"rst: {e}")
+      sys.exit(f"rst: {e}\n{USAGE}")
    for opt, arg in opts:
-      if opt == '-h':
-         print ('rst2html -i <inputfile> -o <outputfile>')
+      if opt in ("-h", "--help"):
+         print (USAGE)
          sys.exit()
-      elif opt in ("-i", "--ifile"):
+      elif opt in ("-i", "--ifile", "--input"):
          inputfile = arg
-      elif opt in ("-o", "--ofile"):
+      elif opt in ("-o", "--ofile", "--output"):
          outputfile = arg
+      elif opt == "--render":
+         render = True
 
 #   print ('Input file is ', inputfile)
 #   print ('Output file is ', outputfile)
@@ -74,7 +78,13 @@ def main(argv):
    if len(outputfile) == 0:
       if len(args) > 0:
          outputfile = args.pop(0)
+      elif render:
+         outputfile = None      # docutils writes to stdout
       else:
+         user = os.environ.get("USER") or getpass.getuser()
+         DIR = f"/tmp/{user}-rst"
+         remove_old_files(DIR)
+
          # Same input file, same output path, so an open window can
          # just be refreshed
          path = os.path.abspath(inputfile)
@@ -89,7 +99,8 @@ def main(argv):
    except OSError as e:
       sys.exit(f"rst: {e.filename or outputfile}: {e.strerror}")
 
-   os.system(f"open {shlex.quote(outputfile)}")
+   if not render:
+      os.system(f"open {shlex.quote(outputfile)}")
 
 if __name__ == "__main__":
    main(sys.argv[1:])
