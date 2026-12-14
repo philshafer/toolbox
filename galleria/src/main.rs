@@ -34,6 +34,9 @@ const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg", "ico", "apng",
 ];
 
+/// Extensions a browser can play directly in a <video>.
+const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm"];
+
 /// Characters escaped when building a Location header from a path.
 const PATH_ESCAPE: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -243,7 +246,7 @@ fn route(ctx: &Ctx, path: &str) -> ResponseBox {
         }
         return text(INDEX_HTML, "text/html; charset=utf-8");
     }
-    if is_image(&full) {
+    if is_image(&full) || is_video(&full) {
         return text(INDEX_HTML, "text/html; charset=utf-8");
     }
     if let Some(r) = renderer_for(ctx, &full) {
@@ -288,12 +291,20 @@ fn is_image(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_video(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| VIDEO_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        .unwrap_or(false)
+}
+
 struct Entry {
     name: String,
     mtime: f64,
     size: u64,
     is_dir: bool,
     is_image: bool,
+    is_video: bool,
 }
 
 fn list(ctx: &Ctx, rel: &str) -> ResponseBox {
@@ -324,6 +335,7 @@ fn list(ctx: &Ctx, rel: &str) -> ResponseBox {
         let is_dir = md.is_dir();
         entries.push(Entry {
             is_image: !is_dir && is_image(Path::new(&name)),
+            is_video: !is_dir && is_video(Path::new(&name)),
             name,
             mtime,
             size: md.len(),
@@ -332,21 +344,21 @@ fn list(ctx: &Ctx, rel: &str) -> ResponseBox {
     }
 
     let mut dirs: Vec<&Entry> = entries.iter().filter(|e| e.is_dir).collect();
-    let mut images: Vec<&Entry> = entries.iter().filter(|e| e.is_image).collect();
+    let mut media: Vec<&Entry> = entries.iter().filter(|e| e.is_image || e.is_video).collect();
     dirs.sort_by(|a, b| name_cmp(&a.name, &b.name));
 
-    let (mode, files) = if images.is_empty() {
+    let (mode, files) = if media.is_empty() {
         let mut files: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir).collect();
         files.sort_by(|a, b| name_cmp(&a.name, &b.name));
         ("files", files)
     } else {
         // Most recent first; ties broken by name for a stable order.
-        images.sort_by(|a, b| {
+        media.sort_by(|a, b| {
             b.mtime
                 .total_cmp(&a.mtime)
                 .then_with(|| name_cmp(&a.name, &b.name))
         });
-        ("images", images)
+        ("media", media)
     };
 
     let to_json = |e: &&Entry| -> Value {
@@ -355,6 +367,7 @@ fn list(ctx: &Ctx, rel: &str) -> ResponseBox {
             "mtime": e.mtime,
             "size": e.size,
             "image": e.is_image,
+            "video": e.is_video,
         })
     };
     let body = json!({
