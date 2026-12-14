@@ -31,6 +31,11 @@ main (int argc, char **argv)
     if (argc >= 2) outline = argv[1];
     else {
 	if (gethostname(host, sizeof(hostname)) < 0) host = lost;
+
+        /* Just can't live with this stupid name */
+        if (strcmp(host, "JNPR-MAC-K4WGNF") == 0)
+            strlcpy(host, "dusk", sizeof(host));
+
 	if (islower(*host)) *host = toupper(*host);
 
 	if (!display) {
