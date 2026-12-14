@@ -106,7 +106,9 @@ table.entries tr.dir a::after { content: "/"; }
   cursor: zoom-in;
 }
 .viewer.zoomed { cursor: zoom-out; }
-.viewer img {
+.viewer:has(video) { cursor: default; }
+.viewer img,
+.viewer video {
   /* margin:auto centres the image but still lets it scroll fully
      when it is larger than the viewport */
   margin: auto;
