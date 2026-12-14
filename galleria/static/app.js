@@ -93,7 +93,7 @@ function currentPath() {
 
 function sortFor(data) {
   if (sortChoice) return sortChoice;
-  return data.mode === "images" ? { key: "date", desc: true } : { key: "name", desc: false };
+  return data.mode === "media" ? { key: "date", desc: true } : { key: "name", desc: false };
 }
 
 function nameCmp(a, b) {
@@ -202,9 +202,14 @@ async function showDir(dir) {
   const sort = sortFor(data);
   const raw = data;
   data = sortListing(data);
-  const images = data.mode === "images";
+  const media = data.mode === "media";
   const nfiles = data.files.length;
-  const what = images ? "image" : "file";
+  let what = "file";
+  if (media) {
+    const hasImage = data.files.some((f) => f.image);
+    const hasVideo = data.files.some((f) => f.video);
+    what = hasImage && hasVideo ? "item" : hasVideo ? "video" : "image";
+  }
   box.append(el("div", { class: "summary" },
     `${data.dirs.length} director${data.dirs.length === 1 ? "y" : "ies"}, ` +
     `${nfiles} ${what}${nfiles === 1 ? "" : "s"}, ${sortLabel(sort)}`));
@@ -244,12 +249,12 @@ async function showDir(dir) {
 
   for (const f of data.files) {
     const attrs = { href: fileUrl(dir, f.name) };
-    if (f.image) attrs["data-spa"] = "image";
-    const tr = el("tr", { class: f.image ? "image" : "file" },
+    if (f.image || f.video) attrs["data-spa"] = "image";
+    const tr = el("tr", { class: (f.image || f.video) ? "media" : "file" },
       el("td", { class: "name" }, el("a", attrs, f.name)),
       el("td", { class: "date" }, fmtDate(f.mtime)),
       el("td", { class: "size" }, fmtSize(f.size)));
-    if (images && lastViewed.get(dir) === f.name) {
+    if (media && lastViewed.get(dir) === f.name) {
       tr.classList.add("current");
       current = tr;
     }
@@ -272,14 +277,14 @@ async function showImage(dir, name) {
       el("div", { class: "error" }, "Cannot list directory: " + e.message)));
     return;
   }
-  // Step through the images in the same order as the listing shows them.
-  let images = sortListing(data).files.filter((f) => f.image);
+  // Step through the media files in the same order as the listing shows them.
+  let images = sortListing(data).files.filter((f) => f.image || f.video);
   let index = images.findIndex((f) => f.name === name);
   if (index < 0) {
-    // Maybe the image is new; refresh the listing once.
+    // Maybe the file is new; refresh the listing once.
     try {
       data = await fetchList(dir, true);
-      images = sortListing(data).files.filter((f) => f.image);
+      images = sortListing(data).files.filter((f) => f.image || f.video);
       index = images.findIndex((f) => f.name === name);
     } catch (e) { /* fall through */ }
   }
@@ -306,6 +311,7 @@ function enterViewer() {
   viewer = {
     box, info,
     img: null,
+    video: false,      // true when the current media is a <video>
     nw: 0, nh: 0,
     scale: null,       // null = fitted to the display
     dir: "", images: [], index: 0,
@@ -327,35 +333,48 @@ function loadCurrent() {
   const f = v.images[v.index];
   const token = ++v.token;
   document.title = f.name;
+  v.video = !!f.video;
 
-  const img = new Image();
-  img.alt = f.name;
-  img.draggable = false;
-  img.onload = () => {
+  const media = v.video ? document.createElement("video") : new Image();
+  media.draggable = false;
+  if (v.video) {
+    media.controls = true;
+    media.playsInline = true;
+    media.preload = "metadata";
+  } else {
+    media.alt = f.name;
+  }
+  const ready = () => {
     if (viewer !== v || token !== v.token) return;
-    v.img = img;
-    v.nw = img.naturalWidth || 300;
-    v.nh = img.naturalHeight || 150;
+    v.img = media;
+    v.nw = (v.video ? media.videoWidth : media.naturalWidth) || 300;
+    v.nh = (v.video ? media.videoHeight : media.naturalHeight) || 150;
     v.scale = null;
-    v.box.replaceChildren(img);
+    v.box.replaceChildren(media);
     applyZoom();
     v.box.scrollTo(0, 0);
     showInfo();
   };
-  img.onerror = () => {
+  const failed = () => {
     if (viewer !== v || token !== v.token) return;
     v.img = null;
     v.box.replaceChildren(el("div", { class: "error", style: "margin:auto" },
       "Cannot load " + f.name));
     showInfo();
   };
-  img.src = rawUrl(v.dir, f.name);
+  if (v.video) {
+    media.addEventListener("loadedmetadata", ready);
+    media.addEventListener("error", failed);
+  } else {
+    media.onload = ready;
+    media.onerror = failed;
+  }
+  media.src = rawUrl(v.dir, f.name);
 
-  // Warm the cache for the neighbours.
+  // Warm the cache for neighbouring images; videos are fetched on demand.
   for (const i of [v.index + 1, v.index - 1]) {
-    if (i >= 0 && i < v.images.length) {
-      new Image().src = rawUrl(v.dir, v.images[i].name);
-    }
+    const n = v.images[i];
+    if (n && !n.video) new Image().src = rawUrl(v.dir, n.name);
   }
 }
 
@@ -395,7 +414,7 @@ function zoomTo(scale, cx, cy) {
 
 function onViewerClick(ev) {
   const v = viewer;
-  if (!v || !v.img) return;
+  if (!v || !v.img || v.video) return; // let native video controls handle clicks
   if (v.scale === null) {
     const r = v.box.getBoundingClientRect();
     zoomTo(1, ev.clientX - r.left, ev.clientY - r.top);
