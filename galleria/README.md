@@ -13,17 +13,18 @@ Then open http://127.0.0.1:8080/.
 
 ## Directory view
 
-- A directory with no images lists its subdirectories and files by
-  name.  Selecting a directory enters it; selecting a file shows it
-  (text files as plain text, others as the browser chooses).
-- A directory with images lists its subdirectories, then its images
-  (no thumbnails) sorted by modification time, newest first.  Other
-  files in that directory are not shown.
+- A directory with no images or videos lists its subdirectories and
+  files by name.  Selecting a directory enters it; selecting a file
+  shows it (text files as plain text, others as the browser chooses).
+- A directory with images or videos lists its subdirectories, then
+  its media files (no thumbnails) sorted by modification time, newest
+  first.  Other files in that directory are not shown.
 - The Name, Date and Size column headings are buttons that sort the
   listing; selecting the current one again reverses it.  The choice
   lasts for the browser tab's session, and display mode steps through
-  the images in the same order.  Directories always stay above files.
-- Returning from display mode highlights the last image you viewed.
+  the media files in the same order.  Directories always stay above
+  files.
+- Returning from display mode highlights the last file you viewed.
 
 ## Rendered files
 
@@ -61,9 +62,10 @@ that also reloads when the file changes.
 | escape, backspace, browser Back       | back to the directory list     |
 | i                                     | pin or unpin the info bar      |
 
-Zoom is reset when moving to another image or back to the list.
-Moving between images replaces the browser history entry, so Back
-always returns to the list.
+Zoom is reset when moving to another file or back to the list.
+Moving between files replaces the browser history entry, so Back
+always returns to the list.  Videos play with the browser's native
+controls instead of click-to-zoom; the other keys still work.
 
 ## Notes
 
@@ -72,4 +74,5 @@ always returns to the list.
 - Symlinks are treated like the files or directories they point to,
   even when the target is outside ROOT.  Dangling links are not shown.
 - Image types: jpg, jpeg, png, apng, gif, webp, avif, bmp, svg, ico.
+- Video types: mp4, m4v, mov, webm.
 - The front end (`static/`) is compiled into the binary.
