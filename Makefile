@@ -37,6 +37,7 @@ bin-files:
 
 INSTALL_TOOLS = \
     install-bonnie \
+    install-claude-rules \
     install-claude-sandbox \
     install-localedump \
     install-memdump \
@@ -59,6 +60,11 @@ remove-attr:
 install-bonnie: ${DESTDIR}/bonnie-log
 ${DESTDIR}/bonnie-log: bonnie/bonnie-log.py ${FORCE}
 	ln -s -f .toolbox/bonnie/bonnie-log.py ${DESTDIR}/bonnie-log
+
+install-claude-rules:
+	mkdir -p ~/.claude
+	ln -s ${REPODIR}/claude-rules ~/.claude/rules
+
 
 CSB = claude-sandbox
 install-claude-sandbox: ${DESTDIR}/${CSB}
