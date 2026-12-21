@@ -183,6 +183,10 @@ check_in_files () {
     set_branch
     files=`git status -s -- "$@" | awk '{print $2}'`
 
+    if [ x"$files" = x ]; then
+	return
+    fi
+
     echo "$files"
     /bin/echo "[Checking files into branch $branch]"
     comment=${USE_COMMENT:-`myreadline "Commit message: "`}
@@ -286,7 +290,7 @@ case "$op" in
 	fi
 	;;
 
-    checkin|check|checkpoint)
+    check-in-files|check-all|checkpoint)
 	## gt checkpoint
 	## == Check in all files after prompting for a single commit message
         git diff -- $file
@@ -305,7 +309,7 @@ case "$op" in
 	fi
 	;;
 
-    check-in-details|ci|cid)
+    checkin|check-in-details|ci|cid)
 	## gt ci [<files>]
 	## == Check in multiple files, prompting for a commit message for
 	## == each file (after displaying a diff)
