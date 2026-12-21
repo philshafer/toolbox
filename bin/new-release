@@ -91,7 +91,7 @@ echo "Current version is $VERS"
 
 echo "Starting new release::"
 
-run "commit any changes" "gt commit"
+run "commit any changes" "gt checkin"
 run "move to main branch" "gt br main"
 run "merge development changes into main" "gt merge-from develop"
 run "bump version number in configure.ac" "bump_version"
@@ -104,7 +104,7 @@ run "build and test" \
     "make clean && make && make install && make test && make dist"
 run "make distcheck" "make distcheck"
 
-run "Commit any changes" "gt commit"
+run "Commit any changes" "gt checkin"
 
 run "upload any documentation changes to gh-pages/" "make upload"
 run "add the release tag" "gt tag $NEW_VERSION"
