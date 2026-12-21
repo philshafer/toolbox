@@ -84,3 +84,7 @@ it is required, make the explanation as clear and simple as possible.
   edits.
 - Temporary files go in the scratchpad.  Before overwriting or
   deleting a file, check what it is, even one you just named.
+- Some project directories (e.g. a plans directory) may be symlinks
+  to a separate repo.  Plain "find" does not follow a symlink given
+  as its own starting path, so it silently finds nothing there; use
+  "find -L", or "ls"/Glob/Read, when a search might cross one.
