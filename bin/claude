@@ -6,6 +6,9 @@ export CLAUDE_CODE_DISABLE_1M_CONTEXT=1
 export EDITOR=$HOME/bin/claude-vi
 export VISUAL=$HOME/bin/claude-vi
 
+# this will stop claudes terminal handling
+# export CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1
+
 # Limit claude's damage radius
 unset SSH_AUTH_SOCK SSH_AGENT_PID
 
