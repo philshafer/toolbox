@@ -105,7 +105,7 @@ needs_recorded () {
 	return 1
     fi
 
-    if [ "$test" = "ditto" -o "$test" = "uu" -o  "$test" = "tt" ]; then
+    if [ "$test" = "ditto" -o "$test" = "uu" -o  "$test" = "tt" -o "$test" = "ii" -o "$test" = "pp" ]; then
 	return 1
     fi
 
@@ -141,6 +141,12 @@ myreadline() {
 
     if [ "$answer" = "==" -o  "$answer" = "=" -o "$answer" = "ditto" ]; then
 	answer="$last"
+
+    elif [ "$answer" = "ii" ]; then
+        answer="initial version"
+
+    elif [ "$answer" = "pp" ]; then
+        answer="new plan files"
 
     elif [ "$answer" = "uu" -o  "$answer" = "tt" ]; then
         answer="update test cases"
@@ -201,7 +207,7 @@ check_in_files () {
 
 amend_comments () {
     set_branch
-    files=`git diff --name-only $origin/$branch $branch - "$@"`
+    files=`git diff --name-only $origin/$branch $branch -- "$@"`
 
     # Filenames returned by --name-only are relative to the top
     set_git_top
@@ -383,6 +389,7 @@ case "$op" in
 	## gt fetch <branch>
 	## == "gt pull" for a different branch
 	## == doesn't change the current branch
+	set_git_top
 	br="$1"
 	if [ x"$1" = x ]; then
 	   echo "missing branch name"
