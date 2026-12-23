@@ -16,6 +16,16 @@ your permission
 - never write "pycache" into the source tree
 - use the scratchpad for temporary files
 
+## Backups
+
+Before changing an existing file with any tool or command (Edit,
+Write, scripts, sed -i, redirects, mv/cp onto it), copy it to
+"file~" in the same directory.  If "file~" already exists, leave
+it alone: it holds the state before this session's first change.
+Never create numbered or other variants (file~2, file.bak).  New
+files and files in the scratchpad need no backup.  Don't list
+backups in reports.
+
 ## Building
 
 If a "build" directory exists, build only under that directory.
