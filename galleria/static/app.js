@@ -12,6 +12,7 @@ const ZOOM_STEP = 1.25;
 const app = document.getElementById("app");
 const listCache = new Map();   // dir -> listing JSON
 const lastViewed = new Map();  // dir -> image name last displayed
+const rotated = new Map();     // "dir/name" -> version, bumped on rotate
 
 let viewer = null;             // state of display mode, or null
 let routeSeq = 0;              // bumped on every route(), to drop stale loads
@@ -41,8 +42,17 @@ function fileUrl(dir, name) {
   return "/" + encPath(join(dir, name));
 }
 
+// Cache-busted once a file has been rotated, so every reference to it
+// (including ones already sitting in the browser's cache) is dropped
+// in favor of a fresh fetch, for the rest of this page's session.
 function rawUrl(dir, name) {
-  return API + "raw/" + encPath(join(dir, name));
+  const key = join(dir, name);
+  const v = rotated.get(key);
+  return API + "raw/" + encPath(key) + (v ? "?v=" + v : "");
+}
+
+function rotateUrl(dir, name, way) {
+  return API + "rotate/" + encPath(join(dir, name)) + "?dir=" + way;
 }
 
 function el(tag, attrs, ...kids) {
@@ -448,6 +458,28 @@ function step(delta) {
   loadCurrent();
 }
 
+// The logical equivalent of "gexif --verbose --backup --rotate <way>"
+// on the current file: back it up to "name~", then rewrite its EXIF
+// Orientation in place.
+async function rotateCurrent(way) {
+  const v = viewer;
+  if (!v || v.video) return;
+  const f = v.images[v.index];
+  showInfo("rotating...");
+  try {
+    const r = await fetch(rotateUrl(v.dir, f.name, way), { method: "POST" });
+    if (!r.ok) throw new Error((await r.text()).trim() || `${r.status} ${r.statusText}`);
+  } catch (e) {
+    showInfo("rotate failed: " + e.message);
+    return;
+  }
+  rotated.set(join(v.dir, f.name), Date.now());
+  listCache.delete(v.dir);
+  if (viewer === v && v.images[v.index] === f) {
+    loadCurrent();
+  }
+}
+
 function backToList() {
   const v = viewer;
   if (!v) return;
@@ -502,6 +534,12 @@ document.addEventListener("keydown", (ev) => {
       viewer.scale = null;
       applyZoom();
       showInfo();
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      rotateCurrent("right");
+    } else if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      rotateCurrent("left");
     }
     return;
   }
