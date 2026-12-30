@@ -1,3 +1,7 @@
+[workspace]
+members = ["gexif"]
+default-members = [".", "gexif"]
+
 [package]
 name = "galleria"
 version = "0.1.0"
@@ -7,6 +11,7 @@ description = "Browse a directory hierarchy of images from a web browser"
 publish = false
 
 [dependencies]
+gexif = { path = "gexif" }
 lexopt = "0.3"
 percent-encoding = "2"
 serde_json = "1"
