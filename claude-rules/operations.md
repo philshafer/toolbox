@@ -41,6 +41,7 @@ If a "build" directory exists, build only under that directory.
 
 ## Work Style
 
+- build/plans is a symlink to the plans repo
 - Plans live in build/plans/ and completed plans should be moved to
 build/plans/Done/
 - Plans should be firm and complete, with specific steps listed that
