@@ -8,6 +8,9 @@
 //!   /_galleria/raw/<path>   raw file bytes (used for images)
 //!   /_galleria/stat/<path>  change token for a file (used by rendered
 //!                           pages to reload when the source changes)
+//!   POST /_galleria/rotate/<path>?dir=left|right
+//!                           rotate a JPEG's EXIF orientation in place,
+//!                           backing up to "<path>~" first
 //!   /_galleria/app.js, /_galleria/style.css   front end
 
 use std::fs;
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -60,6 +63,7 @@ struct Opts {
     threads: usize,
     hidden: bool,
     config: Option<PathBuf>,
+    show_time: bool,
 }
 
 const USAGE: &str = "\
@@ -77,6 +81,8 @@ options:
   --hidden         show dot files and dot directories
   --config FILE    renderer configuration
                    (default ~/.config/galleria/render.conf)
+  --show-time      log each request's method, path, status and
+                   elapsed time to stderr
   --help           show this message
 
 Each non-blank, non-comment line of the renderer configuration gives
@@ -97,6 +103,7 @@ fn parse_args() -> Result<Opts, lexopt::Error> {
         threads: 8,
         hidden: false,
         config: None,
+        show_time: false,
     };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
@@ -107,6 +114,7 @@ fn parse_args() -> Result<Opts, lexopt::Error> {
             Long("threads") => o.threads = p.value()?.parse::<usize>()?.max(1),
             Long("hidden") => o.hidden = true,
             Long("config") => o.config = Some(PathBuf::from(p.value()?)),
+            Long("show-time") => o.show_time = true,
             Long("help") | Short('h') => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -124,6 +132,7 @@ struct Ctx {
     renderers: Vec<Renderer>,
     /// Where rendered output goes: /tmp/galleria-${USER}
     outdir: PathBuf,
+    show_time: bool,
 }
 
 /// One line of the renderer configuration.
@@ -186,6 +195,7 @@ fn main() {
         hidden: opts.hidden,
         renderers,
         outdir,
+        show_time: opts.show_time,
     });
     let workers: Vec<_> = (0..opts.threads)
         .map(|_| {
@@ -204,15 +214,88 @@ fn main() {
 }
 
 fn handle(ctx: &Ctx, req: Request) {
-    let resp = match req.method() {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let url = req.url().to_string();
+    let resp = match &method {
         Method::Get | Method::Head => {
-            let url = req.url();
             let path = url.split(['?', '#']).next().unwrap_or("/");
             route(ctx, path)
         }
+        Method::Post => post_route(ctx, &url),
         _ => error(405, "method not allowed"),
     };
+    let status = resp.status_code().0;
+    // Measured up to the end of the reply, including the time spent
+    // streaming the body (e.g. reading a large image off disk), since
+    // that's what the browser is actually waiting on.
     let _ = req.respond(resp);
+    if ctx.show_time {
+        eprintln!("galleria: {method:?} {url} -> {status} ({:?})", start.elapsed());
+    }
+}
+
+fn post_route(ctx: &Ctx, url: &str) -> ResponseBox {
+    let url = url.split('#').next().unwrap_or(url);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let Some(rest) = path.strip_prefix(PREFIX) else {
+        return error(404, "not found");
+    };
+    if let Some(rel) = rest.strip_prefix("rotate/") {
+        return rotate(ctx, rel, query);
+    }
+    error(404, "not found")
+}
+
+/// Query string value for `name` (first match), percent-decoded.
+fn query_param<'a>(query: &'a str, name: &str) -> Option<std::borrow::Cow<'a, str>> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == name).then(|| percent_decode_str(v).decode_utf8_lossy())
+    })
+}
+
+/// POST /_galleria/rotate/<path>?dir=left|right -- the logical
+/// equivalent of "gexif --verbose --backup --rotate <dir>": back up
+/// the file to "<path>~", then rewrite its EXIF Orientation in place.
+fn rotate(ctx: &Ctx, rel: &str, query: &str) -> ResponseBox {
+    let Some((full, clean)) = resolve(ctx, rel) else {
+        return error(404, "not found");
+    };
+    if !full.is_file() {
+        return error(404, "not found");
+    }
+    let dir = match query_param(query, "dir").as_deref() {
+        Some("left") => gexif::Direction::Left,
+        Some("right") => gexif::Direction::Right,
+        _ => return error(400, "dir must be 'left' or 'right'"),
+    };
+
+    let mut bak = full.as_os_str().to_os_string();
+    bak.push("~");
+    let bak = PathBuf::from(bak);
+    if let Err(e) = fs::copy(&full, &bak) {
+        eprintln!("galleria: {clean}: backup failed: {e}");
+        return error(500, &format!("backup failed: {e}"));
+    }
+    eprintln!("galleria: {clean}: backing up to {}", bak.display());
+
+    match gexif::rotate_orientation_in_place(&full, dir) {
+        Ok(gexif::RotateOutcome::Rotated { from, to }) => {
+            eprintln!("galleria: {clean}: orientation {from} -> {to}");
+            let mut r = Response::from_string(format!(r#"{{"from":{from},"to":{to}}}"#));
+            r.add_header(header("Content-Type", "application/json"));
+            r.boxed()
+        }
+        Ok(gexif::RotateOutcome::NoOrientationTag) => {
+            eprintln!("galleria: {clean}: no Orientation tag present, not rotated");
+            error(422, "no Orientation tag present, not rotated")
+        }
+        Err(e) => {
+            eprintln!("galleria: {clean}: {e}");
+            error(500, &e.to_string())
+        }
+    }
 }
 
 fn route(ctx: &Ctx, path: &str) -> ResponseBox {
@@ -259,9 +342,10 @@ fn route(ctx: &Ctx, path: &str) -> ResponseBox {
 /// Returns the full path and the cleaned relative path.
 ///
 /// The path is checked lexically ("..", "." and, unless --hidden, dot
-/// names are refused), so only entries that actually appear in the tree
-/// are reachable.  Symlinks are then followed wherever they point, just
-/// like plain files and directories.
+/// names are refused, and "*~" backup files are always refused), so
+/// only entries that actually appear in the tree are reachable.
+/// Symlinks are then followed wherever they point, just like plain
+/// files and directories.
 fn resolve(ctx: &Ctx, urlpath: &str) -> Option<(PathBuf, String)> {
     let decoded = percent_decode_str(urlpath).decode_utf8().ok()?;
     let mut parts = Vec::new();
@@ -273,6 +357,9 @@ fn resolve(ctx: &Ctx, urlpath: &str) -> Option<(PathBuf, String)> {
             return None;
         }
         if !ctx.hidden && seg.starts_with('.') {
+            return None;
+        }
+        if seg.ends_with('~') {
             return None;
         }
         parts.push(seg);
@@ -320,6 +407,9 @@ fn list(ctx: &Ctx, rel: &str) -> ResponseBox {
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
         if !ctx.hidden && name.starts_with('.') {
+            continue;
+        }
+        if name.ends_with('~') {
             continue;
         }
         // Follow symlinks; skip dangling ones.
