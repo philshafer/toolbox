@@ -1,6 +1,7 @@
 # Prerequisites
 *.d
 
+tmp
 plans
 angel/Cargo.lock
 angel/data
