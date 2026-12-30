@@ -1,0 +1,10 @@
+[package]
+name = "gexif"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Read and adjust EXIF metadata (orientation, timestamps) in JPEG files"
+publish = false
+
+[dependencies]
+lexopt = "0.3"
