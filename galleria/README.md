@@ -4,7 +4,7 @@ Browse a hierarchy of image directories from a web browser.
 
     cargo build --release
     ./target/release/galleria [--dir DIR] [--bind ADDR] [--port N] [--hidden]
-                              [--config FILE] [ROOT]
+                              [--config FILE] [--show-time] [ROOT]
 
 `--dir DIR` (or a bare ROOT argument) sets the directory to serve;
 the default is the current directory.
@@ -56,6 +56,7 @@ that also reloads when the file changes.
 | click                                 | toggle fit-to-window and 1:1   |
 | cmd-plus / cmd-minus                  | zoom in / out (about 25%)      |
 | cmd-0                                 | back to fit-to-window          |
+| ctrl-right / ctrl-left                | rotate image right / left      |
 | right, down, page down, space         | next image                     |
 | left, up, page up, tab, shift-space   | previous image                 |
 | home / end                            | first / last image             |
@@ -71,8 +72,17 @@ controls instead of click-to-zoom; the other keys still work.
 
 - Dot files and dot directories are hidden (and refused) unless
   `--hidden` is given.
+- Files and directories whose name ends in `~` (editor/backup files)
+  are always hidden and refused.
 - Symlinks are treated like the files or directories they point to,
   even when the target is outside ROOT.  Dangling links are not shown.
 - Image types: jpg, jpeg, png, apng, gif, webp, avif, bmp, svg, ico.
 - Video types: mp4, m4v, mov, webm.
 - The front end (`static/`) is compiled into the binary.
+- `--show-time` logs each request's method, path, status and elapsed
+  time (through the end of the reply, including any file streamed)
+  to stderr.
+- Rotating an image (ctrl-right / ctrl-left) backs it up to `name~`
+  (overwriting any existing one) and rewrites its EXIF Orientation
+  value in place, using the `gexif` library.  Only JPEGs with an
+  Orientation tag can be rotated this way.
