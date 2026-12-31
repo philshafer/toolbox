@@ -29,6 +29,7 @@ use tiny_http::{Header, Method, Request, Response, ResponseBox, Server};
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const STYLE_CSS: &str = include_str!("../static/style.css");
+const FAVICON: &[u8] = include_bytes!("../static/favicon.ico");
 
 const PREFIX: &str = "/_galleria/";
 
@@ -317,7 +318,7 @@ fn route(ctx: &Ctx, path: &str) -> ResponseBox {
         };
     }
     if path == "/favicon.ico" {
-        return error(404, "not found");
+        return bytes(FAVICON, "image/x-icon");
     }
 
     let Some((full, _)) = resolve(ctx, path) else {
@@ -838,6 +839,18 @@ fn text(body: &'static str, ctype: &str) -> ResponseBox {
         200.into(),
         vec![header("Content-Type", ctype)],
         Cursor::new(body.as_bytes().to_vec()),
+        Some(body.len()),
+        None,
+    );
+    r.add_header(header("Cache-Control", "no-cache"));
+    r.boxed()
+}
+
+fn bytes(body: &'static [u8], ctype: &str) -> ResponseBox {
+    let mut r = Response::new(
+        200.into(),
+        vec![header("Content-Type", ctype)],
+        Cursor::new(body.to_vec()),
         Some(body.len()),
         None,
     );
